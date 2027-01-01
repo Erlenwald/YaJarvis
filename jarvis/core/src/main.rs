@@ -102,6 +102,8 @@ mod watchdog;
 mod training_io;
 mod web;
 mod wifi;
+mod wifi_manager;
+mod wifi_psk;
 mod wifi_ap;
 
 use serde_json::{Value, json};
