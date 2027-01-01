@@ -5,7 +5,7 @@
   import { onMount } from "svelte";
   import { icon } from "#helpers/core.js";
   import { speaker } from "#state/panelState.js";
-  import { artOf, clockStr, idleMusicLabel, mountPlayback, music, musicAct, musicData, playMusicQuery, setArt, setYoutubeLike, subscribeLikes } from "#state/player.js";
+  import { artOf, clockStr, idleMusicLabel, mountPlayback, music, musicAct, pollMusic, playMusicQuery, setArt, setYoutubeLike, subscribeLikes } from "#state/player.js";
 
   // Обложка в большом виджете: "card" — с краями, "full" — во весь виджет.
   let { coverView = "card" } = $props();
@@ -38,7 +38,7 @@
   onMount(() => {
     const release = mountPlayback(seek, time, bars, (snapshot) => { state = snapshot; });
     const releaseLikes = subscribeLikes((ids) => { likedSet = new Set(ids); });
-    void musicData();
+    pollMusic();
     return () => {
       release();
       releaseLikes();

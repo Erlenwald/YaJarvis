@@ -12,7 +12,8 @@
   import { applyIconPack } from "#state/iconPack.js";
   import { applyThemeCss } from "#state/panelTheme.js";
   import { S, access, coreUpdated, readJournal, readOrb, readSidebar, reload, routeRequests, showGate, speaker } from "#state/panelState.js";
-  import { musicData, refreshVolume } from "#state/player.js";
+  import { listenPanelEvents } from "#state/panelEvents.js";
+  import { applyPanelEvent, pollMusic, refreshVolume, startPlayerSession, useHttpPlayback } from "#state/player.js";
   import { closeWizard, wizardRequest, wizOpen } from "#state/wizard.js";
 
   let { children } = $props();
@@ -81,8 +82,10 @@
       session = new AbortController();
       orb = readOrb();
       if (!S.settings.onboarded) wizOpen(0);
-      interval = setInterval(() => { if (!document.hidden) void poll(); }, 2000);
-      void poll();
+      startPlayerSession(session.signal);
+      listenPanelEvents(session.signal, applyPanelEvent, useHttpPlayback);
+      interval = setInterval(refreshPanel, 2000);
+      refreshPanel();
     });
 
     void connect();
@@ -147,9 +150,16 @@
     }
   }
 
+  function refreshPanel() {
+    if (!session || document.hidden) return;
+    void poll();
+    pollMusic();
+  }
+
   function stopPolling() {
     session?.abort();
     session = undefined;
+    polling = null;
     clearInterval(interval);
     clearTimeout(fastPoll);
   }
@@ -177,7 +187,10 @@
   // запросы копились бы, а опоздавший ответ вернул бы на экран старое.
   let polling = null;
   function poll() {
-    return polling ??= pollOnce().finally(() => { polling = null; });
+    const current = session;
+    return polling ??= pollOnce().finally(() => {
+      if (current === session) polling = null;
+    });
   }
 
   // Колонка пропала посреди ответа: без предела браузер ждал бы его минутами, и опрос стоял бы.
@@ -220,13 +233,12 @@
     orb = readOrb();
     refreshVolume();
     if (view === navigation) void pageRefresh?.();
-    void musicData();
     clearTimeout(fastPoll);
     if (S.speaker.talking && navigation.nav === "home" && !document.hidden) fastPoll = setTimeout(poll, 500);
   }
 </script>
 
-<svelte:document onvisibilitychange={() => { if (!document.hidden) void poll(); }} />
+<svelte:document onvisibilitychange={refreshPanel} />
 <svelte:window onbeforeunload={(event) => { if (dirty || hasDrafts()) event.preventDefault(); }} />
 
 <SelectMenu />

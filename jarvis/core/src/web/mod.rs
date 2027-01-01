@@ -14,6 +14,7 @@ pub(crate) mod sale_prep;
 mod chatgpt;
 mod config;
 mod console;
+mod events;
 pub(crate) mod diagnostics;
 pub(crate) mod firmware_info;
 mod device;
@@ -336,6 +337,7 @@ pub fn router(app: App) -> Router {
         .route("/api/speaker/room", post(crate::acoustics::measure))
         .route("/api/speaker/house",get(crate::multiroom::house::status).post(crate::multiroom::house::action))
         .route("/api/speaker/group", get(crate::multiroom::status).post(crate::multiroom::configure))
+        .route("/api/events", get(events::stream))
         .route("/api/music", get(music::get).post(music::post))
         .route("/api/audio-bridge/outputs", get(audio_bridge_outputs))
         .route("/api/audio-bridge/output", post(audio_bridge_set_output))

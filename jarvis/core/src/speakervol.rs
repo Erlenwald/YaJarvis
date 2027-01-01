@@ -377,9 +377,39 @@ pub fn step_volume_fine(dir: i64) -> f64 {
     crate::vqe_ctl::set_volume(rounded);
     *FINE.lock().unwrap() = Some((next, applied.unwrap_or(pct)));
     log::info!("громкость колонки: {:.0}%", next * 10.0);
+    publish_volume((next * 10.0).round() as i64);
     drop(_write);
     volume_changed((next * 10.0).round() as i64);
     next
+}
+
+// Для панели не ждём очереди событий плагинов и не запускаем amixer на каждое соединение.
+// Публикуем в порядке записи под VOLUME_WRITE либо при подтверждении от Алисы.
+static PANEL_VOLUME: LazyLock<tokio::sync::watch::Sender<Option<i64>>> =
+    LazyLock::new(|| tokio::sync::watch::channel(None).0);
+
+pub(crate) fn volume_changes() -> tokio::sync::watch::Receiver<Option<i64>> {
+    PANEL_VOLUME.subscribe()
+}
+
+pub(crate) fn publish_volume(pct: i64) {
+    let next = Some(pct.clamp(0, 100));
+    PANEL_VOLUME.send_if_modified(|old| {
+        if *old == next { return false; }
+        *old = next;
+        true
+    });
+}
+
+pub(crate) fn init_panel_volume() {
+    if let Some(pct) = speaker_percent() {
+        // Пока читали микшер, мог уже прийти более свежий уровень.
+        PANEL_VOLUME.send_if_modified(|old| {
+            if old.is_some() { return false; }
+            *old = Some(pct.clamp(0, 100));
+            true
+        });
+    }
 }
 
 /// Громкость колонки в процентах 0..100 с шагом 5 (None — неизвестна).
@@ -555,13 +585,14 @@ fn apply_volume_percent_locked(pct: i64, whole_steps: bool) -> Result<i64, Strin
         return Ok(lvl * 10);
     }
     let master = direct_master_pct_f(level);
-    amixer_set(&[&format!("{master}%")])?;
+    let applied = amixer_set_read(&format!("{master}%"))?;
     let rounded = level.round() as i64;
     save_volume(rounded);
     remember_live_level(rounded);
     *LIVE_VOL.lock().unwrap() = Some((level, Instant::now()));
     crate::vqe_ctl::set_volume(rounded);
-    *FINE.lock().unwrap() = Some((level, master_percent().unwrap_or(master)));
+    *FINE.lock().unwrap() = Some((level, applied.unwrap_or(master)));
+    publish_volume(pct);
     log::info!("громкость колонки: {pct}%");
     Ok(pct)
 }
@@ -597,6 +628,7 @@ pub fn set_volume_level_fine(level: f64) -> Result<f64, String> {
         log::info!("громкость колонки: {pct}%");
     }
     drop(last);
+    publish_volume(pct);
     drop(_write);
     volume_changed(pct);
     Ok(level)
@@ -640,7 +672,11 @@ pub fn update_live_volume(level_0_10: f64) {
         static LAST_LIVE_PCT: LazyLock<Mutex<Option<i64>>> = LazyLock::new(Mutex::default);
         let pct = ((clamped * 2.0).round() * 5.0) as i64;
         let prev = LAST_LIVE_PCT.lock().unwrap().replace(pct);
-        if prev.is_some_and(|old| old != pct) && !VOL.lock().unwrap().busy {
+        let busy = VOL.lock().unwrap().busy;
+        if prev != Some(pct) && !busy && !is_ducked() && !is_announce_vol_active() && !is_alarm_vol_active() {
+            publish_volume(pct);
+        }
+        if prev.is_some_and(|old| old != pct) && !busy {
             // Внешняя смена через Алису (кнопка, приложение): не перезатирать прямым возвратом Master.
             cancel_announce_vol_restore(true);
             // Одна служебная запись — одно сообщение Алисы: дальше громкость меняет уже человек.
@@ -1503,6 +1539,7 @@ fn set_direct_volume(lvl: i64) -> Result<(), String> {
     amixer_set(&[&format!("{pct}%")])?;
     save_volume(lvl);
     remember_live_level(lvl);
+    publish_volume(lvl * 10);
     crate::vqe_ctl::set_volume(lvl);
     Ok(())
 }
@@ -1944,6 +1981,7 @@ fn set_alarm_volume(level: i64) -> Option<Result<(), String>> {
     if let Some(a) = ALARM_VOL.lock().unwrap().as_mut() {
         a.set_manual_level(level, master_pct);
     }
+    publish_volume(level * 10);
     Some(Ok(()))
 }
 
@@ -1971,6 +2009,7 @@ pub fn alarm_vol_begin(target_level: u8, fade_in_s: u16) -> bool {
     let alice_worker_active = VOL.lock().unwrap().busy;
     let hw_ok = !alice_worker_active && pre_master_pct.is_some() && amixer_set(&[&format!("{start_pct}%")]).is_ok();
     if hw_ok {
+        publish_volume(start_level.round() as i64 * 10);
         crate::vqe_ctl::set_volume(start_level.round() as i64);
         let now = Instant::now();
         *ALARM_VOL.lock().unwrap() = Some(AlarmVol {
@@ -2047,6 +2086,7 @@ pub fn alarm_vol_step(elapsed_s: f64, fade_in_s: u16) {
     a.last_master_pct = Some(next_pct);
     a.last_step_at = now;
     a.current_level = level;
+    publish_volume(level.round() as i64 * 10);
     if done {
         a.reached_target = true;
     }
@@ -2065,6 +2105,7 @@ pub fn alarm_vol_end() {
             match amixer_set(&[&format!("{pct}%")]) {
                 Ok(()) => {
                     remember_live_level(level);
+                    publish_volume(level * 10);
                     log::info!("будильник: громкость колонки возвращена к {level} (Master {pct}%)");
                 }
                 Err(e) => log::warn!("будильник: не удалось вернуть громкость колонки к {level}: {e}"),
@@ -2269,6 +2310,7 @@ fn queue_alice_volume(lvl: i64) {
         let mut v = VOL.lock().unwrap();
         v.set = Some(lvl);
         v.set_at = Some(Instant::now());
+        publish_volume(lvl * 10);
         let start = !v.busy;
         v.busy = true;
         start
@@ -2286,6 +2328,7 @@ fn finish() -> i64 {
     v.set_at = Some(Instant::now());
     let level = v.set.unwrap_or(0);
     v.own = Some(OwnLevel { level, pct, stamp });
+    publish_volume(level * 10);
     for tx in v.waiters.drain(..) {
         let _ = tx.send(Ok(level));
     }
