@@ -25,6 +25,7 @@ mod ha_bridge;
 mod ha_categories;
 mod homeassistant;
 mod home;
+mod home_provider;
 mod home_vendor;
 mod keys;
 mod mcp;
@@ -261,6 +262,9 @@ pub fn router(app: App) -> Router {
         .route("/api/profiles/order", post(config::order))
         .route("/api/prompt", put(config::prompt).delete(config::delete_prompt))
         .route("/api/home", get(home::get))
+        .route("/api/home/providers", get(home_provider::providers))
+        .route("/api/home/providers/{provider}/devices/{id}/control", post(home_provider::control).layer(DefaultBodyLimit::max(4096)))
+        .route("/api/home/providers/{provider}/devices/{id}/telemetry", post(home_provider::telemetry).layer(DefaultBodyLimit::max(256)))
         .route("/api/home/zigbee/permit", post(home::permit))
         .route("/api/home/zigbee/debug", get(home::debug))
         .route("/api/home/devices/{id}", put(home::update_device).delete(home::delete_device))
