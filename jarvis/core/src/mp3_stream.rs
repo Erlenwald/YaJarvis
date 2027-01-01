@@ -802,7 +802,13 @@ impl Mp3StreamPlayer {
     }
 }
 
-// Short, low-level left and right notes through the same decoder, resampler
+// The embedded clip peaks at -41 dBFS. Raise only these notes to about
+// -20 dBFS before the channels split, leaving user volume and music alone.
+fn check_note(l: f32, r: f32) -> (f32, f32) {
+    (l * 12.0, r * 12.0)
+}
+
+// Short left and right notes through the same decoder, resampler
 // and output path as jarvis.audio.play. No change to music gain or queue.
 pub async fn check_channels(data_dir: &Path) -> Result<(), String> {
     stream_mp3(None, 0., 2.1, mini1_helper(data_dir).as_deref(),
@@ -996,7 +1002,11 @@ async fn stream_mp3(
             }
         } else {
             for pair in pcm_f32[..sample_count].chunks_exact(2) {
-                stereo_buf.push((pair[0], pair[1]));
+                stereo_buf.push(if source.is_none() {
+                    check_note(pair[0], pair[1])
+                } else {
+                    (pair[0], pair[1])
+                });
             }
         }
         resampler.push_stereo(info.sample_rate, &stereo_buf, &mut resampled);
@@ -1188,13 +1198,18 @@ rmdir busy
         }
     }
 
-    /// 0,2 с голоса: ровно 1000 в обоих каналах.
+    // A test note now crosses 1000 on its own. Use a voice marker above
+    // either note's peak in the mixing test, without changing production gain.
     #[cfg(target_os = "linux")]
-    fn answer(dir: &Path) -> Arc<crate::audio::Player> {
+    const VOICE_MARKER: i16 = 8000;
+
+    /// 0,2 с голоса с постоянным уровнем в обоих каналах.
+    #[cfg(target_os = "linux")]
+    fn answer(dir: &Path, marker: i16) -> Arc<crate::audio::Player> {
         let player = crate::audio::Player::new(dir, Box::new(|| 50), Box::new(|| 1.0));
         player.start(48_000).unwrap();
         player.set_direct(true);
-        for _ in 0..10 { player.write(&[1000; 960]).unwrap(); }
+        for _ in 0..10 { player.write(&[marker; 960]).unwrap(); }
         assert!(!player.moved());
         assert_eq!(player.delay(), crate::bluetooth::mix::DELAY);
         player.finish_checked(Duration::from_secs(3)).unwrap();
@@ -1210,7 +1225,7 @@ rmdir busy
             let music = rt.spawn(async move { check_channels(&data).await });
             speaker_busy(dir, true);
             std::thread::sleep(Duration::from_millis(500));
-            let player = answer(dir);
+            let player = answer(dir, VOICE_MARKER);
             rt.block_on(music).unwrap().unwrap();
             // Колонку отключили посреди разговора: следующая реплика должна открыть другой выход.
             player.start(48_000).unwrap();
@@ -1220,9 +1235,9 @@ rmdir busy
         }) else { return };
         // Музыка — ноты то слева, то справа.
         let near = |v: i16, level: i32| (i32::from(v) - level).abs() <= 8;
-        let voice: Vec<usize> = (0..frames.len()).filter(|&i| near(frames[i].0, 1000) || near(frames[i].1, 1000)).collect();
+        let voice: Vec<usize> = (0..frames.len()).filter(|&i| near(frames[i].0, i32::from(VOICE_MARKER)) || near(frames[i].1, i32::from(VOICE_MARKER))).collect();
         assert!((9_000..11_000).contains(&voice.len()), "голоса {} отсчётов из 9600", voice.len());
-        let mixed = voice.iter().filter(|&&i| !near(frames[i].0, 1000) || !near(frames[i].1, 1000)).count();
+        let mixed = voice.iter().filter(|&&i| !near(frames[i].0, i32::from(VOICE_MARKER)) || !near(frames[i].1, i32::from(VOICE_MARKER))).count();
         assert!(mixed > 4_000, "музыка под голосом молчит: {mixed}");
         let after = frames[voice[voice.len() - 1]..].iter().filter(|f| !near(f.0, 0) || !near(f.1, 0)).count();
         assert!(after > 10_000, "музыка не продолжилась: {after}");
@@ -1247,7 +1262,7 @@ rmdir busy
             });
             speaker_busy(dir, true);
             std::thread::sleep(Duration::from_millis(400));
-            answer(dir);
+            answer(dir, 1000);
             rt.block_on(music).unwrap();
         }) else { return };
         let count = |frame| frames.iter().filter(|&&f| f == frame).count();
@@ -1256,7 +1271,7 @@ rmdir busy
     }
 
     #[test]
-    fn channel_check_has_separate_quiet_left_then_right_notes() {
+    fn channel_check_has_separate_audible_left_then_right_notes() {
         let mut bytes = &include_bytes!("../assets/stereo-check.mp3")[..];
         bytes = &bytes[nanomp3::id3v2_len(bytes)..];
         let mut decoder = Box::new(nanomp3::Decoder::new());
@@ -1271,6 +1286,8 @@ rmdir busy
             assert_eq!(frame.sample_rate, 44100);
             assert_eq!(frame.channels.num(), 2);
             for pair in pcm[..2 * frame.samples_produced].chunks_exact(2) {
+                let (l, r) = check_note(pair[0], pair[1]);
+                let pair = [l, r];
                 let half = usize::from(n >= 44100);
                 for i in 0..2 {
                     peaks[half][i] = peaks[half][i].max(pair[i].abs());
@@ -1280,8 +1297,8 @@ rmdir busy
         }
         assert!((90_000..100_000).contains(&n));
         for (i, peak) in peaks.iter().enumerate() {
-            assert!((0.005..0.012).contains(&peak[i]), "{peaks:?}");
-            assert!(peak[1-i] < 0.0005, "{peaks:?}");
+            assert!((0.08..0.13).contains(&peak[i]), "{peaks:?}");
+            assert!(peak[1-i] < 0.006, "{peaks:?}");
         }
     }
 
