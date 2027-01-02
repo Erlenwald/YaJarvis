@@ -678,6 +678,28 @@ impl Music {
         self.state.lock().unwrap().playing
     }
 
+    /// У телефона и Алисы остаётся штатное управление громкостью.
+    pub(crate) fn step_channel(&self) -> Option<crate::speakervol::Channel> {
+        use crate::speakervol::Channel;
+        if self.phone.playing() || self.alice_playing() {
+            None
+        } else if self.plugin_playing() || self.voice_pause.lock().unwrap().is_some() {
+            // Пауза на время ответа сохраняет цель до остановки или смены трека.
+            Some(Channel::Music)
+        } else {
+            Some(Channel::Voice)
+        }
+    }
+
+    pub(crate) fn volume_action(&self, text: &str) -> Option<crate::speakervol::VolumeAction> {
+        use crate::speakervol::{ChannelVolume, VolumeAction, parse_volume_command};
+        let action = parse_volume_command(text)?;
+        if let VolumeAction::Step(dir) = action && let Some(channel) = self.step_channel() {
+            return Some(VolumeAction::Channel(ChannelVolume::Step(channel, dir)));
+        }
+        Some(action)
+    }
+
     pub(crate) fn alice_playing(&self) -> bool {
         self.alice.lock().unwrap().playing()
     }
@@ -804,9 +826,14 @@ impl Music {
         // Independent processes may hold the PCM device. In-process streams use
         // the normal mixer and ducking, so never pause them for a conversation.
         // On Bluetooth the mixer is ours (bluetooth::mix).
-        if provider_id == "youtube" || !matches!(&target.runtime, crate::plugins::Runtime::Process(_))
-            || self.state.lock().unwrap().mixed
-        {
+        // Официальный youtube api:2 — такой же RPC-провайдер, как Process api:2;
+        // старый api:1 и встроенные/Lua остаются исключением.
+        let pausable = match &target.runtime {
+            crate::plugins::Runtime::Process(_) => true,
+            crate::plugins::Runtime::Official(official) => official.is_api2(),
+            _ => false,
+        };
+        if !pausable || self.state.lock().unwrap().mixed {
             return None;
         }
         if !host.source_allows_pause(&provider_id) { return None; }
@@ -1990,7 +2017,9 @@ impl Music {
         let merged_history = merge_histories(&ledger_entries, &provider_histories, UNIFIED_HISTORY_MAX);
 
         let preferred = self.preferred.get().map(|f| f()).unwrap_or_default();
+        let live = live_stream(&music);
         if let Some(obj) = music.as_object_mut() {
+            obj.insert("live".into(), json!(live));
             obj.insert("history".into(), Value::Array(merged_history.clone()));
             obj.insert("sources".into(), Value::Array(sources.clone()));
             obj.insert("preferred".into(), Value::String(preferred.clone()));
@@ -3559,7 +3588,7 @@ pub fn volume_loop(
         let mut duck_unsupported: HashSet<String> = HashSet::new();
         loop {
             while !*playing_rx.borrow_and_update() && !*active_rx.borrow_and_update() {
-                last_vol = None;
+                if last_vol.take().is_some() { crate::tone::set_plugin_gain(None); }
                 tokio::select! {
                     r = playing_rx.changed() => if r.is_err() { return; },
                     r = active_rx.changed() => if r.is_err() { return; },
@@ -3570,6 +3599,10 @@ pub fn volume_loop(
                 .as_deref()
                 .and_then(|id| host.music_provider(id))
                 .or_else(|| host.music_providers().into_iter().next());
+            if last_vol.as_ref().is_some_and(|(id, _)| provider.as_ref().is_none_or(|p| p.id != *id)) {
+                last_vol = None;
+                crate::tone::set_plugin_gain(None);
+            }
             if *playing_rx.borrow() {
                 if let Some(ref p) = provider
                     && active_id.is_some()
@@ -3591,15 +3624,18 @@ pub fn volume_loop(
                         .is_none_or(|(id, prev)| id != &p.id || (*prev - v).abs() > 1e-4)
                 {
                     match p.runtime.notify("volume", json!({"v": v})).await {
-                        Ok(()) => last_vol = Some((p.id.clone(), v)),
+                        Ok(()) => {
+                            crate::tone::set_plugin_gain(Some((&p.id, v)));
+                            last_vol = Some((p.id.clone(), v));
+                        }
                         Err(err) if is_unsupported_op(&err) => {
                             duck_unsupported.insert(p.id.clone());
                         }
                         Err(_) => {}
                     }
                 }
-            } else {
-                last_vol = None;
+            } else if last_vol.take().is_some() {
+                crate::tone::set_plugin_gain(None);
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
@@ -3935,6 +3971,23 @@ fn merge_track_fields(dst: &mut Value, src: &Value, prefer_src: bool) -> bool {
         changed = true;
     }
     changed
+}
+
+/// Эфир: у радио и прямой трансляции нет длины, перематывать и повторять нечего. Плагин говорит об этом сам (`live`),
+/// а если промолчал — верим длине ноль. У обычной песни она бывает нулевой только в первые секунды.
+fn live_stream(state: &Value) -> bool {
+    let on = |key: &str| state[key] == true;
+    if !on("playing") && !on("paused") {
+        return false;
+    }
+    if let Some(live) = state["live"].as_bool() {
+        return live;
+    }
+    let track = &state["track"];
+    let lengths = [&state["dur"], &state["total_dur"], &track["Duration"], &track["duration"], &track["durationMs"], &track["duration_ms"]];
+    let zero = lengths.iter().any(|v| v.as_f64() == Some(0.0));
+    let known = lengths.iter().any(|v| v.as_f64().is_some_and(|d| d > 0.0) || v.as_str().is_some_and(|d| d.chars().any(|c| ('1'..='9').contains(&c))));
+    zero && !known && !on("loading") && (on("paused") || state["pos"].as_f64().unwrap_or(0.0) >= 3.0)
 }
 
 fn snapshot_likes(snapshot: &Value) -> Value {
@@ -4717,6 +4770,46 @@ mod tests {
         assert!(playing("spotify").await);
         assert!(!playing("yandex-music").await, "прежний источник продолжает играть");
         host.stop_all().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn volume_targets_follow_playback_without_changing_the_speaker() {
+        use crate::speakervol::{Channel::{Music as Song, Voice}, ChannelVolume::{Step, Set}, VolumeAction::{Channel, StationStep, Mute}};
+        let music = Music::default();
+        let dir = std::env::temp_dir().join(format!("jarvis-volume-{}", crate::settings::rand_hex(6)));
+        let store = crate::settings::Store::open(dir.join("settings.json")).unwrap();
+        assert_eq!(music.volume_action("тише"), Some(Channel(Step(Voice, -1))));
+        music.event_from("demo", "music.state", json!({"active":true,"playing":true,"mixed":true}));
+        assert_eq!(music.volume_action("сделай потише"), Some(Channel(Step(Song, -1))));
+        assert_eq!(music.volume_action("говори тише"), Some(Channel(Step(Voice, -1))));
+        assert_eq!(music.volume_action("громче на колонке"), Some(StationStep(1)));
+        assert_eq!(music.volume_action("выключи звук"), Some(Mute(true)));
+        music.event_from("demo", "music.state", json!({"active":true,"paused":true}));
+        assert_eq!(music.volume_action("тише"), Some(Channel(Step(Voice, -1))));
+        assert_eq!(music.volume_action("музыку погромче"), Some(Channel(Step(Song, 1))));
+        let voice = store.voice_volume();
+        for (action, expected) in [
+            (Set(Song, 25), 25), (Step(Song, -1), 20), (Set(Song, 10), 10),
+            (Step(Song, -1), 10), (Set(Song, 100), 100), (Step(Song, 1), 100),
+        ] {
+            assert_eq!(action.apply(&store).unwrap(), expected);
+            assert_eq!(store.with(|s| s.music_volume), expected);
+            assert_eq!(store.voice_volume(), voice);
+        }
+        store.update::<std::io::Error>(|s| {
+            s.profiles[0].volume = 0;
+            s.profiles.push(crate::settings::Profile { id: "second".into(), volume: 35, ..Default::default() });
+            Ok(())
+        }).unwrap();
+        Set(Voice, 45).apply(&store).unwrap();
+        assert_eq!(store.with(|s| (s.volume, s.profiles[0].volume)), (45, 0));
+        store.set_dialog_profile(Some("second".into()));
+        assert_eq!(Step(Voice, -1).apply(&store).unwrap(), 30);
+        assert_eq!(Step(Song, -1).apply(&store).unwrap(), 95);
+        let saved = crate::settings::Store::open(dir.join("settings.json")).unwrap().get();
+        // При загрузке штатная миграция заполняет нулевой уровень общим.
+        assert_eq!((saved.volume, saved.profiles[0].volume, saved.profiles[1].volume, saved.music_volume), (45, 45, 30, 95));
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -5527,11 +5620,14 @@ mod tests {
         let seq0 = m.transport_seq.load(Ordering::Acquire);
         let tok = VoicePauseToken { provider: "vkpymusic".into(), track_id: "trk-1".into(), seq: seq0 };
         *m.voice_pause.lock().unwrap() = Some(tok.clone());
+        m.set_remote(Remote { active: true, paused: true, cur: json!({"ID":"trk-1"}), ..Default::default() });
+        assert_eq!(m.step_channel(), Some(crate::speakervol::Channel::Music));
 
         // User stops/pauses -> seq bumps and token clears
         let seq1 = m.bump_transport_seq();
         assert!(seq1 > seq0);
         assert!(m.voice_pause.lock().unwrap().is_none());
+        assert_eq!(m.step_channel(), Some(crate::speakervol::Channel::Voice));
 
         // Re-arm token, then simulate plugin reporting another track
         *m.voice_pause.lock().unwrap() = Some(VoicePauseToken { provider: "vkpymusic".into(), track_id: "trk-1".into(), seq: seq1 });
@@ -5540,6 +5636,27 @@ mod tests {
             "cur": {"ID": "trk-2", "Title": "Two"}
         }));
         assert!(m.voice_pause.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn a_stream_without_length_is_live() {
+        let radio = json!({"playing": true, "paused": false, "pos": 42.0, "dur": 0, "track": {"ID": "r", "Title": "Радио", "Duration": 0}});
+        let with = |patch: Value| {
+            let mut state = radio.clone();
+            for (key, value) in patch.as_object().unwrap() { state[key.as_str()] = value.clone(); }
+            live_stream(&state)
+        };
+        assert!(with(json!({})));
+        // На паузе эфир остаётся эфиром, хотя счёт начнётся заново.
+        assert!(with(json!({"playing": false, "paused": true, "pos": 0})));
+        assert!(!with(json!({"playing": false})), "ничего не играет");
+        // Песня ещё открывается: длина вот-вот появится.
+        assert!(!with(json!({"pos": 1.0})) && !with(json!({"loading": true})));
+        assert!(!with(json!({"dur": 210})) && !with(json!({"track": {"Duration": 210}})) && !with(json!({"track": {"duration": "3:30"}})));
+        // Плагин длину не сообщает вовсе (AirPlay): это ещё не радио.
+        assert!(!live_stream(&json!({"playing": true, "pos": 42.0, "track": {"ID": "a"}})));
+        // Слово плагина важнее догадки.
+        assert!(!with(json!({"live": false})) && with(json!({"live": true, "pos": 0.0, "dur": 3600})));
     }
 
     #[test]

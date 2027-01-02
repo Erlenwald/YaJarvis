@@ -1,6 +1,7 @@
 <script>
   import CoverBackground from "#components/CoverBackground.svelte";
   import OutputPicker from "#components/OutputPicker.svelte";
+  import PlayerVolume from "#components/PlayerVolume.svelte";
   import { onMount } from "svelte";
   import { icon, toast } from "#helpers/core.js";
   import { speaker } from "#state/panelState.js";
@@ -8,8 +9,8 @@
     artOf,
     clockStr,
     idleMusicLabel,
+    isStation,
     mountPlayback,
-    mountVolume,
     music,
     musicAct,
     musicLink,
@@ -27,8 +28,6 @@
   let cover = $state();
   let time = $state();
   let seek = $state();
-  let volume = $state();
-  let level = $state(null);
   let titleWidth = $state(0);
   let textWidth = $state(0);
   let pending = $state(false);
@@ -56,6 +55,8 @@
   let fallback = $derived(active ? artOf(track, false, state) : "");
   let link = $derived(active ? musicLink(state) : "");
   let overflow = $derived(Math.max(0, textWidth - titleWidth));
+  let live = $derived(active && !!state?.live);
+  let station = $derived(live && isStation(state));
   let duration = $derived(state?.dur ? clockStr(state.dur) : "");
   let youtubeSigned = $derived(
     Boolean($speaker?.youtube?.plugin && ($speaker?.youtube?.account?.signed_in || $speaker?.youtube?.set)),
@@ -78,11 +79,9 @@
 
   onMount(() => {
     const releasePlayback = mountPlayback(seek, time, null, (snapshot) => { state = snapshot; });
-    const releaseVolume = mountVolume(volume, (value) => { level = value; });
     const releaseLikes = subscribeLikes((ids) => { likedSet = new Set(ids); });
     return () => {
       releasePlayback();
-      releaseVolume();
       releaseLikes();
     };
   });
@@ -251,7 +250,8 @@
   {/if}
 
   <div class={styles.bottom}>
-    <div class={["progress", styles.seek]} aria-hidden={!active}>
+    <div class={["progress", styles.seek, { live }]} aria-hidden={!active}>
+      {#if live}<span class="on-air"><i></i>{state.paused ? "Эфир на паузе" : "В эфире"}</span>{/if}
       <span class="roll" id="pl-cur" bind:this={time}></span><div bind:this={seek}></div><span>{duration}</span>
     </div>
     <div class={styles.bar}>
@@ -263,7 +263,7 @@
               aria-label={isLiked ? "Убрать лайк" : "Поставить лайк"} aria-pressed={isLiked}
               onclick={toggleLike}>{@html icon("heart")}<span>Лайк</span></button>
         {/if}
-        {#if active}
+        {#if active && !station}
           <button class="cbtn" id="pl-related" type="button" disabled={pending}
             data-tip="Играть похожие треки" aria-label="Играть похожие"
             onclick={(event) => control(event, "related")}>{@html icon("radio")}<span>Похожие</span></button>
@@ -292,15 +292,15 @@
       <div class={styles.controls}>
         <button class="cbtn" id="pl-stop" type="button" disabled={!active || pending} data-tip="Выключить" aria-label="Выключить"
           onclick={(event) => control(event, "stop")}>{@html icon("stop", "solid")}</button>
-        <button class="cbtn" id="pl-prev" type="button" disabled={!active || pending || state?.can_prev === false}
-          aria-label="Предыдущий" onclick={(event) => control(event, "prev")}>{@html icon("prev", "solid")}</button>
+        <button class="cbtn" id="pl-prev" type="button" disabled={!active || pending || state?.can_prev === false || (station && state?.can_next === false)}
+          aria-label={station ? "Предыдущая станция" : "Предыдущий"} onclick={(event) => control(event, "prev")}>{@html icon("prev", "solid")}</button>
         <button class="cbtn big" id="pl-toggle" type="button" disabled={playback === "loading" || pending}
           aria-busy={playback === "loading"}
           aria-label={playback === "playing" ? "Пауза" : state?.paused ? "Продолжить" : "Включить музыку"}
           onclick={(event) => control(event, "toggle")}>{@html icon(playback === "playing" ? "pause" : "play", "solid")}</button>
         <button class="cbtn" id="pl-next" type="button" disabled={!active || pending || state?.can_next === false}
-          aria-label="Следующий" onclick={(event) => control(event, "next")}>{@html icon("skip", "solid")}</button>
-        {#if !yandex && typeof state?.repeat==="boolean"}
+          aria-label={station ? "Следующая станция" : "Следующий"} onclick={(event) => control(event, "next")}>{@html icon("skip", "solid")}</button>
+        {#if !yandex && !live && typeof state?.repeat==="boolean"}
         <button class="cbtn" class:on={repeatMode !== "off"} data-repeat={repeatMode} id="pl-repeat" type="button"
           disabled={!active || pending || yandex}
           data-tip={repeatLabel} aria-label={repeatLabel} aria-pressed={repeatMode !== "off"}
@@ -310,9 +310,7 @@
         </button>
         {/if}
       </div>
-      <div class={styles.volume} class:hidden={level === null} id="np-vol" title="Громкость колонки">
-        {@html icon("speaker")}<div bind:this={volume}></div><b class="vol-big" id="vol-big" data-v={level ?? undefined}>{level ?? "–"}%</b>
-      </div>
+      <PlayerVolume {state} class={styles.volume} />
     </div>
   </div>
 </section>

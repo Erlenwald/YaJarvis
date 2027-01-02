@@ -320,26 +320,38 @@ pub fn voice_step(dir: i64) {
     });
 }
 
-static LAST_STEP: LazyLock<Mutex<Option<(i64, Instant)>>> = LazyLock::new(Mutex::default);
-
-/// Одно «громче» слышат двое: встроенный распознаватель колонки и расшифровка фразы в разговоре.
-/// Шаг в ту же сторону в пределах 2,5 с считаем повтором той же команды.
-pub fn claim_step(dir: i64) -> bool {
-    let mut last = LAST_STEP.lock().unwrap();
-    let now = Instant::now();
-    if let Some((d, at)) = *last
-        && d == dir.signum()
-        && now.saturating_duration_since(at) < Duration::from_millis(2500)
-    {
-        return false;
-    }
-    *last = Some((dir.signum(), now));
-    true
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StepSource {
+    Spot,
+    Transcript(Option<Channel>),
 }
 
-/// Шаг от штатного распознавателя: запоминаем, чтобы расшифровка той же фразы не шагнула второй раз.
-pub fn note_step(dir: i64) {
-    *LAST_STEP.lock().unwrap() = Some((dir.signum(), Instant::now()));
+#[derive(Default)]
+struct StepGuard(Option<(StepSource, i64, Instant)>);
+
+impl StepGuard {
+    // У споттера нет полной фразы. Сохраняем решение первого обработчика,
+    // даже если к приходу второго музыка уже остановилась или возобновилась.
+    fn claim(&mut self, source: StepSource, dir: i64, now: Instant) -> bool {
+        if let Some((prev, d, at)) = self.0
+            && d == dir.signum() && now.saturating_duration_since(at) < Duration::from_millis(2500)
+            && (source == prev || source == StepSource::Spot || prev == StepSource::Spot)
+        {
+            return false;
+        }
+        self.0 = Some((source, dir.signum(), now));
+        true
+    }
+}
+
+static LAST_STEP: LazyLock<Mutex<StepGuard>> = LazyLock::new(Mutex::default);
+
+pub fn claim_step(dir: i64) -> bool {
+    LAST_STEP.lock().unwrap().claim(StepSource::Transcript(None), dir, Instant::now())
+}
+
+pub fn claim_spot_step(dir: i64) -> bool {
+    LAST_STEP.lock().unwrap().claim(StepSource::Spot, dir, Instant::now())
 }
 
 /// Последний шаг кнопками по 5 %: уровень с половинкой и какой Master он дал.
@@ -877,6 +889,7 @@ fn service_volume_changed(pct: i64) {
 /// Громкость поменял человек: синхронизация дома и событие плагинам. Приглушение под разговор
 /// сюда не приходит, а подъём будильника пропускаем.
 fn volume_changed(pct: i64) {
+    crate::tone::volume(pct);
     plugin::notify(pct);
     share_volume(pct);
 }
@@ -2249,7 +2262,119 @@ pub enum VolumeAction {
     Set(i64),
     Step(i64),
     StationStep(i64),
+    Channel(ChannelVolume),
     Mute(bool),
+}
+
+impl VolumeAction {
+    /// Детский разговор: громкость не выше `limit`. «Громче» у предела выставляет сам предел,
+    /// а если взрослый уже сделал громче, оставляет как есть.
+    pub fn capped(self, limit: Option<i64>) -> Self {
+        match limit {
+            Some(limit) => self.capped_at(limit, speaker_volume),
+            None => self,
+        }
+    }
+
+    pub fn capped_with_store(self, limit: Option<i64>, store: &Store) -> Self {
+        match self {
+            Self::Channel(change) => Self::Channel(change.capped(limit, store)),
+            other => other.capped(limit),
+        }
+    }
+
+    fn capped_at(self, limit: i64, now: impl FnOnce() -> Option<i64>) -> Self {
+        match self {
+            Self::Set(n) => Self::Set(n.min(limit)),
+            Self::Step(d) | Self::StationStep(d) if d > 0 => {
+                let now = now().unwrap_or(limit);
+                if now + d > limit { Self::Set(now.max(limit)) } else { self }
+            }
+            other => other,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Channel {
+    Music,
+    Voice,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChannelVolume {
+    Step(Channel, i64),
+    Set(Channel, i64),
+}
+
+impl ChannelVolume {
+    /// Детский разговор: отдельный канал музыки/голоса не поднимается выше `limit * 10%`.
+    pub fn capped(self, limit: Option<i64>, store: &Store) -> Self {
+        let Some(limit) = limit else { return self };
+        let max_pct = (limit * 10).clamp(10, 100);
+        match self {
+            Self::Set(channel, percent) => Self::Set(channel, percent.min(max_pct)),
+            Self::Step(channel, dir) if dir > 0 => {
+                let dialog = store.dialog_profile_id();
+                let current = store.with(|s| match channel {
+                    Channel::Music => s.music_volume,
+                    Channel::Voice => s.voice_volume_target(dialog.as_deref()).1,
+                });
+                if current + 5 * dir > max_pct {
+                    Self::Set(channel, current.max(max_pct))
+                } else {
+                    self
+                }
+            }
+            other => other,
+        }
+    }
+
+    /// Меняем обычный уровень, даже когда плеер приглушён на время ответа.
+    pub fn apply(self, store: &Store) -> std::io::Result<i64> {
+        self.apply_for(store, None)
+    }
+
+    pub fn apply_for(self, store: &Store, expected_profile: Option<&str>) -> std::io::Result<i64> {
+        let mut level = 0;
+        store.update::<std::io::Error>(|s| {
+            let (Self::Step(channel, _) | Self::Set(channel, _)) = self;
+            let change = |current: i64| match self {
+                Self::Step(_, dir) => current + 5 * dir,
+                Self::Set(_, percent) => percent,
+            };
+            level = match channel {
+                Channel::Music => {
+                    s.music_volume = change(s.music_volume).clamp(10, 100);
+                    s.music_volume
+                }
+                Channel::Voice => s.change_voice_volume(store.dialog_profile_id().as_deref(), expected_profile, change)?,
+            };
+            Ok(())
+        })?;
+        Ok(level)
+    }
+
+    pub fn spoken(self, store: &Store) -> std::io::Result<i64> {
+        if let Self::Step(channel, dir) = self
+            && !LAST_STEP.lock().unwrap().claim(StepSource::Transcript(Some(channel)), dir, Instant::now()) {
+            let dialog = store.dialog_profile_id();
+            return Ok(store.with(|s| match channel {
+                Channel::Music => s.music_volume,
+                Channel::Voice => s.voice_volume_target(dialog.as_deref()).1,
+            }));
+        }
+        self.apply(store)
+    }
+
+    pub fn reply(self, result: std::io::Result<i64>) -> String {
+        let (Self::Step(channel, _) | Self::Set(channel, _)) = self;
+        let what = match channel { Channel::Music => "музыки", Channel::Voice => "голоса" };
+        match result {
+            Ok(level) => format!("Громкость {what} {level}%."),
+            Err(_) => format!("Не удалось изменить громкость {what}."),
+        }
+    }
 }
 
 pub fn parse_volume_command(text: &str) -> Option<VolumeAction> {
@@ -2258,6 +2383,21 @@ pub fn parse_volume_command(text: &str) -> Option<VolumeAction> {
     let t = command.strip_suffix(" пожалуйста").unwrap_or(&command).trim();
     if text.trim_end().ends_with('?') {
         return None;
+    }
+    let request = t.strip_prefix("сделай ").unwrap_or(t);
+    use Channel::{Music, Voice};
+    for (target, channel) in [
+        ("музыку", Music), ("музыка", Music), ("громкость музыки", Music),
+        ("голос", Voice), ("себя", Voice), ("говори", Voice), ("громкость голоса", Voice),
+    ] {
+        let Some(word) = request.strip_prefix(target).and_then(|s| s.strip_prefix(' '))
+            .or_else(|| request.strip_suffix(target)?.strip_suffix(' ')) else { continue };
+        let dir = match word {
+            "тише" | "потише" | "убавь" | "уменьши" => -1,
+            "громче" | "погромче" | "прибавь" | "увеличь" => 1,
+            _ => continue,
+        };
+        return Some(VolumeAction::Channel(ChannelVolume::Step(channel, dir)));
     }
     let bare = [" на колонке", " колонки", " динамика"]
         .iter()
@@ -2307,11 +2447,23 @@ pub fn parse_volume_command(text: &str) -> Option<VolumeAction> {
     {
         return Some(step(-1));
     }
-    let t = ["поставь ", "установи ", "выставь ", "сделай ", "измени ", "поменяй ",
-        "увеличь ", "уменьши ", "прибавь ", "убавь "]
+    let t = ["поставь ", "установи ", "выставь ", "сделай ", "измени ", "поменяй "]
         .iter()
         .find_map(|prefix| t.strip_prefix(prefix))
         .unwrap_or(t);
+    for (prefix, channel) in [("громкость музыки ", Music), ("музыку на ", Music),
+                              ("громкость голоса ", Voice), ("голос на ", Voice)] {
+        let Some(value) = t.strip_prefix(prefix) else { continue };
+        let value = value.strip_prefix("на ").or_else(|| value.strip_prefix("до ")).unwrap_or(value);
+        let words: Vec<_> = value.split_whitespace().collect();
+        let (level, used) = crate::timers::consume_ru_num(&words)?;
+        if matches!(&words[used..], [] | ["процент" | "процента" | "процентов"]) && (10..=100).contains(&level) {
+            return Some(VolumeAction::Channel(ChannelVolume::Set(channel, level)));
+        }
+        return None;
+    }
+    let t = ["увеличь ", "уменьши ", "прибавь ", "убавь "]
+        .iter().find_map(|prefix| t.strip_prefix(prefix)).unwrap_or(t);
     let t = t.strip_prefix("громкость ")?;
     let t = ["на колонке ", "колонки ", "динамика "]
         .iter()
@@ -2858,6 +3010,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn child_volume_never_goes_above_the_limit() {
+        use VolumeAction::{Mute, Set, StationStep, Step};
+        assert_eq!(Set(9).capped_at(5, || Some(3)), Set(5));
+        assert_eq!(Set(4).capped_at(5, || Some(3)), Set(4));
+        assert_eq!(Step(1).capped_at(5, || Some(3)), Step(1));
+        assert_eq!(Step(3).capped_at(5, || Some(3)), Set(5));
+        assert_eq!(StationStep(1).capped_at(5, || Some(5)), Set(5));
+        assert_eq!(Step(1).capped_at(5, || Some(8)), Set(8), "«громче» не должно делать тише");
+        // Громкость не узнать — шаг вверх всё равно не выше предела.
+        assert_eq!(Step(1).capped_at(5, || None), Set(5));
+        // Тише и выключение звука не трогаем.
+        assert_eq!(Step(-2).capped_at(5, || Some(9)), Step(-2));
+        assert_eq!(Mute(false).capped_at(5, || Some(9)), Mute(false));
+        assert_eq!(Set(9).capped(None), Set(9));
+    }
+
+    #[test]
     fn lamp_schedule_acts_only_at_the_edges() {
         use Lamp::{Lava, Night};
         // Прогоняем минуту за минутой: что горело, что хочет расписание, что стало.
@@ -3143,12 +3312,40 @@ pcm.dmix_spk {
     }
 
     #[test]
+    fn volume_step_has_one_owner_in_either_order() {
+        use StepSource::{Spot, Transcript};
+        let now = Instant::now();
+        for target in [None, Some(Channel::Music), Some(Channel::Voice)] {
+            for (first, second) in [(Spot, Transcript(target)), (Transcript(target), Spot)] {
+                let mut guard = StepGuard::default();
+                assert!(guard.claim(first, -1, now));
+                assert!(!guard.claim(second, -1, now + Duration::from_secs(1)));
+                assert!(guard.claim(second, -1, now + Duration::from_secs(3)));
+                assert!(guard.claim(second, 1, now + Duration::from_secs(3)));
+            }
+        }
+    }
+
+    #[test]
     fn direct_volume_table_and_voice_parser() {
         assert_eq!(direct_master_pct(0), 0);
         assert_eq!(direct_master_pct(10), 100);
         assert_eq!(master_level_from_pct(55), 5.0);
         assert_eq!(parse_volume_command("сделай погромче"), Some(VolumeAction::Step(1)));
         assert_eq!(parse_volume_command("тише"), Some(VolumeAction::Step(-1)));
+        use super::{Channel::{Music, Voice}, ChannelVolume::{Set, Step}, VolumeAction::Channel};
+        assert_eq!(parse_volume_command("говори потише"), Some(Channel(Step(Voice, -1))));
+        assert_eq!(parse_volume_command("сделай себя громче"), Some(Channel(Step(Voice, 1))));
+        assert_eq!(parse_volume_command("громкость голоса 30%"), Some(Channel(Set(Voice, 30))));
+        assert_eq!(parse_volume_command("громкость голоса тридцать пять процентов"), Some(Channel(Set(Voice, 35))));
+        assert_eq!(parse_volume_command("сделай музыку потише"), Some(Channel(Step(Music, -1))));
+        assert_eq!(parse_volume_command("громче музыку"), Some(Channel(Step(Music, 1))));
+        assert_eq!(parse_volume_command("громкость музыки двадцать пять процентов"), Some(Channel(Set(Music, 25))));
+        assert_eq!(parse_volume_command("поставь громкость музыки на 35%"), Some(Channel(Set(Music, 35))));
+        for text in ["громкость музыки?", "музыку тише?", "включи песню тише", "громкость музыки 200%",
+                     "прибавь громкость музыки на 20 процентов", "музыка в спальне тише"] {
+            assert_eq!(parse_volume_command(text), None, "{text}");
+        }
         assert_eq!(parse_volume_command("Джарвис, громче на колонке"), Some(VolumeAction::StationStep(1)));
         assert_eq!(parse_volume_command("убавь громкость колонки"), Some(VolumeAction::StationStep(-1)));
         assert_eq!(parse_volume_command("тише на колонке, пожалуйста"), Some(VolumeAction::StationStep(-1)));

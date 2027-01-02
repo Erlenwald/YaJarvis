@@ -51,15 +51,19 @@ fn patch_settings_for(s: &mut Settings, v: &Value, model: &str) -> Result<(), st
         "wake_interrupt",
         "voice_barge_in",
         "log_stt_text",
+        "classic_native_vad",
         "ignore_mentions",
         "keep_assistant",
         "whisper_reply",
+        "character_rotation",
+        "character_rotation_time",
         "end_chime",
         "wake_reply_enabled",
         "wake_reply_instant",
         "wake_reply_sound",
         "voice_error_alice",
         "wake_check",
+        "wake_cloud_check",
         "vpn",
         "vpn_auto_switch",
         "chatgpt_voice_transport",
@@ -72,6 +76,7 @@ fn patch_settings_for(s: &mut Settings, v: &Value, model: &str) -> Result<(), st
         "smart_speaker_volume",
         "music_eq",
         "room_eq",
+        "sound",
         "memory",
         "context",
         "follow_up_s",
@@ -200,7 +205,7 @@ fn patch_settings_for(s: &mut Settings, v: &Value, model: &str) -> Result<(), st
                 }
                 out[k][name] = on.clone();
             }
-        } else if ["modes", "night", "memory", "alarm_prep"].contains(&k.as_str()) && v.is_object() && out[k].is_object() {
+        } else if ["modes", "night", "memory", "alarm_prep", "sound"].contains(&k.as_str()) && v.is_object() && out[k].is_object() {
             // Меняем только присланное. Вкладка, открытая с утра, иначе вернула бы всё, что с тех пор
             // поменяли голосом: «не беспокоить», ночной режим, яркость часов.
             for (name, value) in v.as_object().into_iter().flatten() {
@@ -221,7 +226,7 @@ fn patch_settings_for(s: &mut Settings, v: &Value, model: &str) -> Result<(), st
         } else if k == "led" {
             let obj = v.as_object().ok_or_else(|| invalid("Ожидался объект led"))?;
             let mut updated = false;
-            for key in ["enabled", "music", "eyes", "moods", "auto_brightness", "alice_animations"] {
+            for key in ["enabled", "music", "eyes", "mini2_eyes", "moods", "auto_brightness", "alice_animations"] {
                 if let Some(value) = obj.get(key) {
                     let enabled = value.as_bool().ok_or_else(|| invalid(format!("led.{key} должен быть true/false")))?;
                     out[k][key] = enabled.into();
@@ -284,6 +289,19 @@ fn patch_settings_for(s: &mut Settings, v: &Value, model: &str) -> Result<(), st
                 out[k]["alice_preset"] = json!(preset);
                 updated = true;
             }
+            if let Some(value) = obj.get("brightness_calibration") {
+                let calibration: crate::settings::BrightnessCalibration = if value.is_null() {
+                    Default::default()
+                } else {
+                    serde_json::from_value(value.clone())
+                        .map_err(|_| invalid("Калибровка яркости — объект {dark, bright} или null"))?
+                };
+                if !calibration.valid() {
+                    return Err(invalid("Светлая точка калибровки должна быть заметно выше тёмной: включите самое яркое обычное освещение комнаты и повторите замер"));
+                }
+                out[k]["brightness_calibration"] = json!(calibration);
+                updated = true;
+            }
             if let Some(value) = obj.get("music_display") {
                 let value: crate::settings::MusicDisplayStyle = serde_json::from_value(value.clone())
                     .map_err(|_| invalid("Неизвестный режим дисплея"))?;
@@ -339,6 +357,11 @@ fn patch_settings_for(s: &mut Settings, v: &Value, model: &str) -> Result<(), st
     next.alice_duck_db = next.alice_duck_db.clamp(ALICE_DUCK_DB.0, ALICE_DUCK_DB.1);
     next.room_eq = next.room_eq.map(|v|v.clamp(-6,0));
     next.music_eq = next.music_eq.map(|d| d.clamp(-12, 12));
+    // Три ползунка присылает вкладка, открытая ещё до обновления: последнее слово за ней.
+    if input.contains_key("music_eq") && input.get("sound").is_none() {
+        next.sound.bands = None;
+    }
+    next.sound.check().map_err(invalid)?;
     next.train_limit_mb = next.train_limit_mb.clamp(1, MAX_TRAIN_LIMIT_MB);
     if next.memory.provider.starts_with("plugin:") &&
         (crate::llm::memory_plugin(&next.memory.provider).is_none()
@@ -388,6 +411,12 @@ fn patch_settings_for(s: &mut Settings, v: &Value, model: &str) -> Result<(), st
         if !time.is_empty() && crate::settings::hhmm(time).is_none() {
             return Err(invalid("Время ночного режима — HH:MM"));
         }
+    }
+    if input.contains_key("character_rotation_time") {
+        let Some(minutes) = crate::settings::hhmm(&next.character_rotation_time) else {
+            return Err(invalid("Время смены характера должно быть в формате ЧЧ:ММ"));
+        };
+        next.character_rotation_time = format!("{:02}:{:02}", minutes / 60, minutes % 60);
     }
     if crate::settings::hhmm(&next.modes.from).is_none() || crate::settings::hhmm(&next.modes.to).is_none()
         || next.modes.brightness > 100
@@ -453,14 +482,17 @@ pub async fn settings(State(app): State<App>, Json(v): Json<Value>) -> Response 
     if let Err(e) = app.store.update(|s| patch_settings(s, &v)) {
         return bad(e.to_string());
     }
+    if v.get("wake_cloud_check") == Some(&Value::Bool(false)) || v.get("wake_enabled") == Some(&Value::Bool(false)) {
+        app.engine.cancel_cloud_name_check();
+    }
     if v.get("voice_barge_in").is_some() {
         app.engine.own_voice.reset();
     }
     let s = app.store.get();
     crate::jlog::set_timezone(&s.timezone);
     app.engine.leds.configure(&s.led_for());
-    crate::mp3_stream::set_eq(s.music_eq);
     crate::mp3_stream::set_room(s.room_eq);
+    crate::tone::set(&s.sound, s.eq_bands(), s.is_night());
     crate::bluetooth::sync_settings(&s);
     if v.get("standalone_no_alice").is_some() {
         app.engine.listener.request_reload();
@@ -479,6 +511,7 @@ fn save_profile_in_store(
     data_dir: &std::path::Path,
     p: &mut Profile,
 ) -> Result<(), std::io::Error> {
+    p.dot_continuous_dialog = p.provider_managed();
     p.normalize_wake_words();
     p.wake_words = crate::wake_profiles::validate_wake_words(data_dir, &p.wake_words)
         .map_err(invalid)?;
@@ -880,6 +913,21 @@ mod tests {
     }
 
     #[test]
+    fn character_rotation_rejects_bad_time_and_protects_the_day() {
+        let mut s = Settings::default();
+        assert!(!s.character_rotation);
+        assert_eq!(s.character_rotation_time, "04:00");
+        assert!(patch_settings(&mut s, &json!({"character_rotation":true,"character_rotation_time":"25:99"})).is_err());
+        assert!(!s.character_rotation);
+        patch_settings(&mut s, &json!({"character_rotation":true,"character_rotation_time":"2:30"})).unwrap();
+        assert!(s.character_rotation);
+        assert_eq!(s.character_rotation_time, "02:30");
+        assert!(patch_settings(&mut s, &json!({"character_rotation":"да"})).is_err());
+        assert!(patch_settings(&mut s, &json!({"character_rotation_day":"2030-01-01"})).is_err());
+        assert!(s.character_rotation_day.is_empty());
+    }
+
+    #[test]
     fn alarm_prep_takes_only_lights_and_covers() {
         let mut s = Settings::default();
         assert!(s.alarm_prep.devices.is_empty() && !s.alarm_prep.summary, "по умолчанию выключено");
@@ -889,6 +937,21 @@ mod tests {
             assert!(patch_settings(&mut s, &json!({"alarm_prep": {"devices": [bad]}})).is_err(), "{bad}");
         }
         assert_eq!(s.alarm_prep.devices, ["light.bed", "cover.blind"]);
+    }
+
+    #[test]
+    fn cloud_name_consent_is_separate_and_strictly_boolean() {
+        let mut s: Settings = serde_json::from_str("{}").unwrap();
+        patch_settings(&mut s, &json!({"wake_check":true,"whisper_reply":true})).unwrap();
+        assert!(!s.wake_cloud_check);
+        for bad in [json!("on"), json!(1), json!(null)] {
+            assert!(patch_settings(&mut s, &json!({"wake_cloud_check":bad})).is_err());
+            assert!(!s.wake_cloud_check);
+        }
+        patch_settings(&mut s, &json!({"wake_cloud_check":true})).unwrap();
+        assert!(s.wake_cloud_check);
+        patch_settings(&mut s, &json!({"wake_cloud_check":false})).unwrap();
+        assert!(!s.wake_cloud_check && s.whisper_reply && s.wake_check);
     }
 
     #[test]
@@ -907,6 +970,33 @@ mod tests {
         patch_settings(&mut s, &json!({"zigbee_enabled": true, "volume": 55})).unwrap();
         assert!(s.zigbee_enabled);
         assert_eq!(s.volume, 55);
+    }
+
+    #[test]
+    fn sound_settings_keep_what_was_not_sent() {
+        let mut s = Settings::default();
+        assert!(s.sound.bluetooth && s.eq_bands() == [0; 9]);
+        patch_settings(&mut s, &json!({"sound": {"bands": [40, 0, 0, 0, 0, 0, 0, 0, -40]}})).unwrap();
+        patch_settings(&mut s, &json!({"sound": {"level": "tracks", "presets": [{"name": " Кухня ", "bands": [1, 2, 3, 0, 0, 0, 0, 0, 0]}]}})).unwrap();
+        assert_eq!((s.eq_bands()[0], s.eq_bands()[8]), (12, -12));
+        assert_eq!((s.sound.level.as_str(), s.sound.presets[0].name.as_str()), ("tracks", "Кухня"));
+        for bad in [
+            json!({"level": "loud"}),
+            json!({"presets": [{"name": " РОК "}]}),
+            json!({"bands": [1, 2]}),
+            json!({"presets": [{"name": " "}]}),
+            json!({"presets": [{"name": "Дом"}, {"name": "дом"}]}),
+        ] {
+            assert!(patch_settings(&mut s, &json!({"sound": bad.clone()})).is_err(), "{bad}");
+        }
+        assert_eq!(s.sound.presets.len(), 1);
+        // Старые настройки читаются, обработка для Bluetooth остаётся включённой.
+        let old: Settings = serde_json::from_value(json!({"music_eq": [3, 0, 0]})).unwrap();
+        assert!(old.sound == Default::default() && old.sound.bluetooth);
+        // Три прежних ползунка продолжают звучать, пока не тронули полосы, и старая вкладка их ещё меняет.
+        assert_eq!(old.eq_bands(), [3, 1, 0, 0, 0, 0, 0, 0, 0]);
+        patch_settings(&mut s, &json!({"music_eq": [0, 2, 0]})).unwrap();
+        assert_eq!(s.eq_bands(), [0, 0, 0, 1, 2, 1, 0, 0, 0]);
     }
 
     #[test]
@@ -1003,6 +1093,29 @@ mod tests {
         let mut old = serde_json::to_value(s).unwrap();
         old.as_object_mut().unwrap().remove("log_stt_text");
         assert!(!serde_json::from_value::<Settings>(old).unwrap().log_stt_text);
+    }
+
+    #[test]
+    fn calibration_can_be_saved_and_reset_but_invalid_pairs_are_rejected() {
+        let mut s = Settings::default();
+        for bad in [json!({"dark":-1}), json!({"dark":20,"bright":10}), json!("bad")] {
+            assert!(patch_settings(&mut s, &json!({"led":{"brightness_calibration":bad}})).is_err());
+        }
+        patch_settings(&mut s, &json!({"led":{"brightness_calibration":{"dark":1,"bright":100}}})).unwrap();
+        assert_eq!(s.led.brightness_calibration.complete(), Some((1.0, 100.0)));
+        patch_settings(&mut s, &json!({"led":{"brightness_calibration":null}})).unwrap();
+        assert!(s.led.brightness_calibration.is_empty());
+    }
+
+    #[test]
+    fn classic_vad_is_opt_in_for_new_and_existing_profiles() {
+        let mut s = Settings::default();
+        assert!(!s.classic_native_vad);
+        patch_settings(&mut s, &json!({"classic_native_vad":true})).unwrap();
+        assert!(s.classic_native_vad);
+        let mut old = serde_json::to_value(&s).unwrap();
+        old.as_object_mut().unwrap().remove("classic_native_vad");
+        assert!(!serde_json::from_value::<Settings>(old).unwrap().classic_native_vad);
     }
 
     #[test]

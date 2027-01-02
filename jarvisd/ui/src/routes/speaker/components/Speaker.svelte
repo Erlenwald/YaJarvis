@@ -86,11 +86,13 @@
   import Rooms from "./Rooms.svelte";
   import MicTest from "./MicTest.svelte";
   import SystemSounds from "./SystemSounds.svelte";
+  import SoundTuning from "./SoundTuning.svelte";
   import HearingWizard from "./HearingWizard.svelte";
   import BluetoothCard from "./BluetoothCard/BluetoothCard.svelte";
+  import WifiManager from "./WifiManager.svelte";
   import { untilText } from "#helpers/clock.js";
   import { api, toast } from "#helpers/core.js";
-  import { S, reload } from "#state/panelState.js";
+  import { S, reload, speaker } from "#state/panelState.js";
   import { musicData } from "#state/player.js";
   import Lighting from "./Lighting/Lighting.svelte";
   import NightMode from "./NightMode/NightMode.svelte";
@@ -181,6 +183,11 @@
   });
 
   onMount(() => () => controller.abort());
+  // Открытая страница сразу показывает пресет, который включили голосом.
+  onMount(() => speaker.subscribe((next) => {
+    const sound = next?.settings?.sound;
+    if (sound && !pending.size && String(sound.bands) !== String(settings.sound?.bands)) state = { ...state, settings: { ...settings, sound } };
+  }));
 
   async function refresh() {
     await reload();
@@ -204,22 +211,13 @@
       const changes = getChanges();
       await api("PUT", "/api/settings", changes);
       const next = { ...settings, ...changes };
-      for (const part of ["home_use", "modes", "night"]) {
+      for (const part of ["home_use", "modes", "night", "sound"]) {
         if (changes[part]) next[part] = { ...settings[part], ...changes[part] };
       }
       state = { ...state, settings: next };
       await refresh();
       if (!signal.aborted) toast(typeof message === "function" ? message(changes) : message);
     });
-  }
-
-  const presets = [["Ровно",[0,0,0]],["Бас",[4,0,-1]],["Вокал",[-2,3,1]],["Рок",[3,-1,3]],["Подкаст",[-4,3,0]]];
-  let eqIndex = $derived(presets.findIndex(([,bands])=>bands.every((n,i)=>settings.music_eq?.[i]===n)));
-
-  async function saveEq(index, value) {
-    const next = index < 0 ? [0, 0, 0] : [...(settings.music_eq || [0, 0, 0])];
-    if (index >= 0) next[index] = value;
-    await save("music_eq", () => ({ music_eq: next }), index < 0 ? "Эквалайзер сброшен" : "Эквалайзер сохранён");
   }
 
   function saveToggle(key, value, onMessage, offMessage) {
@@ -242,21 +240,9 @@
   }
 
   let rebooting = $state(false);
-  let wifiApStarting = $state(false);
-  async function startWifiAp() {
-    if (wifiApStarting) return;
-    if (!await ask("Включить точку доступа YaJarvis-Setup? Колонка временно отключится от текущего Wi-Fi (до 10 минут или до выбора новой сети).")) {
-      return;
-    }
-    wifiApStarting = true;
-    try {
-      const res = await api("POST", "/api/wifi/setup/start");
-      toast(`Точка доступа ${res?.ssid || "YaJarvis-Setup"} запускается — подключитесь с телефона к ней`);
-    } catch (error) {
-      toast(error.message, true);
-    } finally {
-      wifiApStarting = false;
-    }
+  async function saveCloudCheck(value) {
+    if (value && !await ask("Проверять неясное имя у Gemini? Когда колонке послышится имя, звук из комнаты уйдёт в Gemini, даже если её не звали. Каждая проверка расходует квоту.")) return;
+    saveToggle("wake_cloud_check", value, "Неясное имя проверит Gemini", "Неясное имя больше не отправляется в Gemini");
   }
   async function saveNoAlice(value) {
     if (value && !await ask("Выключить Алису? Таймеры и громкость перейдут к Джарвису. Вместе с Алисой на колонке остановится хаб умного дома Яндекса: устройства Zigbee и Matter, подключённые через эту колонку, будут не в сети, пока режим включён. Джарвис перезапустится, это займёт около 20 секунд.")) {
@@ -486,6 +472,7 @@
 
 
 {#snippet wifiSetupFields()}
+  <WifiManager localDomain={state.speaker?.local_domain || ""} panelPort={state.speaker?.panel_port || 0} />
   <div class="f">
     <label for="s-local-domain">Локальный домен (.local)</label>
     <input id="s-local-domain" type="text" value={settings.local_domain || ""} disabled={pending.has("local_domain")}
@@ -549,13 +536,6 @@
     <label for="s-dns-servers">Свои DNS-серверы</label>
     <input id="s-dns-servers" type="text" value={settings.dns_servers || ""} disabled={pending.has("dns_servers") || dnsBackend === "none"}
       placeholder={dnsDoh ? "1.1.1.1, tls://1.1.1.1#cloudflare-dns.com или https://cloudflare-dns.com/dns-query" : dnsDot ? "1.1.1.1 или tls://1.1.1.1#cloudflare-dns.com" : "1.1.1.1, 8.8.8.8"} autocomplete="off" spellcheck="false" onchange={(event) => saveText(event, "dns_servers")}>
-  </div>
-  <div class="f">
-    <label for="wifi-ap">Другая сеть Wi-Fi</label>
-    <button id="wifi-ap" type="button" class="btn" disabled={wifiApStarting} onclick={startWifiAp}>
-      {wifiApStarting ? "Включаю…" : "Включить точку доступа"}
-    </button>
-    <small>Колонка включит сеть YaJarvis-Setup для настройки. То же — 5 нажатий кнопки микрофона.</small>
   </div>
 {/snippet}
 
@@ -637,6 +617,8 @@
   {@render toggle("Проверять имя перед ответом", "wake_check", !!settings.wake_check,
     (value) => saveToggle("wake_check", value, "Сначала проверяю имя, потом отвечаю", "Отклик сразу, как у Алисы"),
     "Меньше ложных срабатываний: если имя расслышано неуверенно, колонка молчит, пока не найдёт его в расшифровке. Для Gemini, OpenAI, Grok и ElevenLabs.")}
+  {@render toggle("Проверять неясное имя у Gemini", "wake_cloud_check", !!settings.wake_cloud_check, saveCloudCheck,
+    "Помогает дозваться издалека. Если имя слышно неуверенно, колонка отправляет в Gemini последние 3 секунды звука и то, что сказано следом. Так туда может попасть и чужой разговор в комнате, а каждая проверка расходует квоту. Если имени в расшифровке нет, колонка молчит. Только для слова «Джарвис» и ассистента на Gemini Live.")}
   {#each ranges as range (range.key)}
     <div class="f">
       <label for={"speaker-" + range.key}>{range.label}</label>
@@ -684,6 +666,9 @@
   {@render toggle("Текст распознанных фраз в логах", "log_stt_text", !!settings.log_stt_text,
     (value) => saveToggle("log_stt_text", value, "Запись распознанных фраз включена", "Запись распознанных фраз выключена"),
     "В «Логи → Джарвис» по фильтру STT будут видны слова, которые услышал ассистент, в том числе случайные разговоры. В отчёт для баг-репорта эти строки не попадут. Выключение не удаляет старые записи из текущего журнала.")}
+  {@render toggle("Проверять речь перед распознаванием", "classic_native_vad", !!settings.classic_native_vad,
+    (value) => saveToggle("classic_native_vad", value, "Проверка речи со следующего диалога включена", "Проверка речи со следующего диалога выключена"),
+    "В классическом режиме детектор Станции отсеивает шум перед распознаванием. Может пропустить тихие слова. При сбое или отсутствии детектора звук обрабатывается как обычно. Действует со следующего диалога.")}
   {@render toggle("Защита от ложных срабатываний", "counteractivation_enabled", !!settings.counteractivation_enabled,
     (value) => saveToggle("counteractivation_enabled", value, "Защита от ложных срабатываний включена", "Защита от ложных срабатываний выключена"),
     "Отличает живой голос от телевизора. Нужен модуль jarvis-bio.")}
@@ -765,25 +750,6 @@
   {/if}
 {/snippet}
 
-{#snippet equalizerFields()}
-  <div class="f">
-    <label for="music-tone">Пресет</label>
-    <select id="music-tone" value={eqIndex} disabled={pending.has("music_eq")}
-      onchange={e=>{const [title,bands]=presets[e.currentTarget.value];void save("music_eq",()=>({music_eq:bands}),title)}}>
-      {#each presets as [title],i}<option value={i}>{title}</option>{/each}
-      {#if eqIndex===-1}<option value={-1} disabled>Свой</option>{/if}
-    </select>
-  </div>
-  {#each [["Бас", 0], ["Середина", 1], ["Верха", 2]] as [label, i] (i)}
-    <div class="f">
-      <label for={"eq-" + i}>{label}</label>
-      <SettingRange id={"eq-" + i} {label} min={-12} max={12} step={1} value={(settings.music_eq || [0, 0, 0])[i] ?? 0}
-        format={(value) => (value > 0 ? "+" : "") + value + " дБ"} disabled={pending.has("music_eq")}
-        onchange={(value) => saveEq(i, value)} />
-    </div>
-  {/each}
-{/snippet}
-
 {#snippet modeSwitch(key,title,help)}
   {@render toggle(title,"modes."+key,!!modes[key],v=>patchMode(key,v),help)}
 {/snippet}
@@ -838,7 +804,7 @@
 {@render settingSection("Воспроизведение",
   "",
   hearingFields)}
-  {@render settingSection("Эквалайзер", "", equalizerFields)}
+  <SoundTuning {settings} {pending} {save} />
   <Rooms {settings} {pending} {save}/>
 
 {:else if section==="sounds"}

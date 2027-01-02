@@ -12,7 +12,7 @@ let musicWrite;
 let session;
 let live; // undefined — HTTP, null — по SSE нет активного источника
 let needsDetails = false;
-let lastDetails = 0;
+let nextDetails = 0;
 let musicRevision = 0;
 export const clockStr = (s) => { s = Math.max(0, Math.floor(s || 0)); return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`; };
 const mPlaying = () => !!M?.playing && !M.paused && !M.connecting && !M.loading;
@@ -102,6 +102,9 @@ function acceptMusic(state, resetClock = true) {
   renderMusic();
 }
 
+// Станция, а не песня: у эфира нет длины и похожих треков, а «дальше» — другие станции.
+export const isStation = (state) => !!state?.live && !!state.source && !["youtube", "yandex"].includes(state.source);
+
 export function subscribeMusic(listener) {
   listener(M);
   musicListeners.add(listener);
@@ -109,6 +112,21 @@ export function subscribeMusic(listener) {
 }
 
 const idle = { source: "", source_name: "", track: null, playing: false, paused: false, loading: false, pos: 0, dur: 0 };
+
+// Для сверки ответа /api/music применяем те же ограничения, что и
+// music/panel.rs. Радиоплагин может использовать адрес потока как ID.
+function panelLabel(value) {
+  const text = String(value ?? "");
+  if (text.includes("://") || text.startsWith("data:") || text.startsWith("//")) return "";
+  return text.length > 256 ? Array.from(text).slice(0, 256).join("") : text;
+}
+
+function matchesSnapshot(details, snapshot) {
+  if (sameTrack(details, snapshot)) return true;
+  return details.source === snapshot.source && ["ID", "Title", "Author"].every(
+    key => panelLabel(details.track?.[key]) === (snapshot.track?.[key] || "")
+  );
+}
 
 function sameTrack(a, b) {
   return (a?.source || "") === (b?.source || "") &&
@@ -175,21 +193,24 @@ function acceptReply(reply) {
     acceptMusic(details);
     return;
   }
-  if (live && !sameTrack(details, live)) {
+  if (live && !matchesSnapshot(details, live)) {
     needsDetails = true;
     return;
   }
   const state = live ?? idle;
   const track = state.track ? { ...details.track, ...state.track } : {};
   acceptMusic({ ...details, ...state, track, pos: M.pos, ...(!state.track && { cover: "", link: "" }) }, false);
-  lastDetails = performance.now();
+  // Ядро распознаёт эфир без явной метки только через три секунды.
+  // Один дополнительный запрос на обычном такте уточнит тип потока.
+  const checkLive = needsDetails && state.playing && !state.paused && !state.dur && !details.live && state.pos < 3;
+  nextDetails = performance.now() + (checkLive ? 4000 : 30000);
   needsDetails = false;
 }
 
 // Обычный такт панели также подхватывает изменения каталога и настроек,
 // для которых нет событий. Ошибки и несовпадение трека повторяем на следующем такте.
 export function pollMusic() {
-  if (live === undefined || needsDetails || performance.now() - lastDetails >= 30000) void musicData();
+  if (live === undefined || needsDetails || performance.now() >= nextDetails) void musicData();
 }
 
 export async function musicData() {
@@ -327,7 +348,7 @@ export function mountPlayback(seekEl, timeEl, eqEl, onMusic) {
   };
 
   const seek = jelly(seekEl, { label: "Перемотка", min: 0, max: Math.max(1, M?.dur || 1), value: 0, format: clockStr, keyStep: 5,
-    disabled: () => !M?.dur,
+    disabled: () => !M?.dur || !!M.live,
     onInput(v) {
       if (staleDrag) return;
       seekHeld = v;
@@ -340,7 +361,7 @@ export function mountPlayback(seekEl, timeEl, eqEl, onMusic) {
     },
     onChange(v) {
       seekHeld = null;
-      if (staleDrag || !M?.dur) {
+      if (staleDrag || !M?.dur || M.live) {
         staleDrag = false;
         Motion.add(anim);
         return;

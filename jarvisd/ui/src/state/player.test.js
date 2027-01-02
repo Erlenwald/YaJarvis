@@ -1,10 +1,62 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
-  applyPanelEvent, artOf, music, musicData, musicWithReply, playbackClock,
+  applyPanelEvent, artOf, isStation, music, musicData, musicWithReply, playbackClock,
   pollMusic, setVolume, startPlayerSession, subscribeMusic, useHttpPlayback,
 } from "./player.js";
-import { journal, readJournal, reload, S } from "./panelState.js";
+import { journal, readJournal, reload, speaker, savePlayerVolume, S } from "./panelState.js";
+
+test("задержавшиеся ответы не меняют уровень другого профиля и не отменяют запись музыки", async (t) => {
+  let state;
+  t.after(speaker.subscribe(value => { state = value; }));
+  const voice = Promise.withResolvers();
+  const old = Promise.withResolvers();
+  let polls = 0;
+  t.mock.method(globalThis, "fetch", async (url, opts) => {
+    if (url === "/api/state") return Response.json({
+      settings: { music_volume: 40 }, voice_volume_set: 30, voice_volume_profile: "a", speaker: {},
+    });
+    if (url === "/api/journal") return ++polls === 1
+      ? Response.json({ voice_volume_set: 30, voice_volume_profile: "b" }) : old.promise;
+    assert.equal(url, "/api/speaker/volume");
+    const body = JSON.parse(opts.body);
+    if (body.target === "music") return Response.json({ percent: body.percent });
+    assert.deepEqual(body, { target: "voice", percent: 45, profile: "a" });
+    return voice.promise;
+  });
+  await reload();
+  const write = savePlayerVolume("voice", 45);
+  await readJournal();
+  voice.resolve(Response.json({ percent: 45 }));
+  await write;
+  assert.equal(state.voice_volume_profile, "b");
+  assert.equal(state.voice_volume_set, 30);
+  const poll = readJournal();
+  await savePlayerVolume("music", 55);
+  old.resolve(Response.json({ music_volume: 40 }));
+  await poll;
+  assert.equal(state.settings.music_volume, 55);
+  assert.equal(S.settings.music_volume, 55);
+  assert.equal(S.voice_volume_set, 30);
+});
+
+test("голосовая команда обновляет громкость музыки в открытом плеере отдельно от колонки", async (t) => {
+  let state;
+  t.after(speaker.subscribe(value => { state = value; }));
+  t.mock.method(globalThis, "fetch", async url => {
+    if (url === "/api/state") return Response.json({ settings: { music_volume: 40 }, voice_volume_set: 30, speaker: { volume_pct: 20 } });
+    assert.equal(url, "/api/journal");
+    return Response.json({ music_volume: 35, voice_volume_set: 25, volume_pct: 20 });
+  });
+  await reload();
+  assert.equal(state.settings.music_volume, 40);
+  const before = state;
+  await readJournal();
+  assert.notEqual(state, before);
+  assert.equal(state.settings.music_volume, 35);
+  assert.equal(state.voice_volume_set, 25);
+  assert.equal(state.speaker.volume_pct, 20);
+});
 
 test("отложенный опрос плеера не затирает исключение, отмена сохраняет контракт music", async (t) => {
   let snapshot;
@@ -75,6 +127,54 @@ async function player(t) {
   t.after(() => { unsubscribe(); session.abort(); });
   return { requests, current: () => state, send: (type, music, volume_pct = 45) => applyPanelEvent({ music, volume_pct }, type) };
 }
+
+test("событие общей громкости не отменяет независимые уровни музыки и голоса из journal", async t => {
+  const { requests, send } = await player(t);
+  S.settings = { music_volume: 40 };
+  send("snapshot", null, 20);
+  const poll = readJournal();
+  send("volume_changed", null, 55);
+  requests.at(-1).reply({ volume_pct: 20, music_volume: 35, voice_volume_set: 25 });
+  await poll;
+  assert.equal(S.speaker.volume_pct, 55);
+  assert.equal(S.settings.music_volume, 35);
+  assert.equal(S.voice_volume_set, 25);
+});
+
+test("признак эфира из подробностей сохраняется при паузе и сбрасывается при смене источника", async t => {
+  const { requests, current, send } = await player(t);
+  const radio = { ...song, source: "radio", dur: 0 };
+  send("snapshot", radio);
+  requests.shift().reply({ ...radio, live: true });
+  await flush();
+  send("playback_changed", { ...radio, playing: false, paused: true });
+  assert.equal(isStation(current()), true);
+  send("source_changed", song);
+  assert.equal(isStation(current()), false);
+});
+
+test("эфир с URL вместо ID уточняется один раз, адрес не попадает в снимок", async t => {
+  const { requests, current, send } = await player(t);
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  const radio = { ...song, source: "radio", dur: 0, track: { ...song.track, ID: "" } };
+  const full = { ...radio, track: { ...radio.track, ID: "https://example.invalid/stream" } };
+  send("snapshot", radio);
+  requests.shift().reply({ ...full, live: false });
+  await flush();
+  now = 2000;
+  pollMusic();
+  assert.equal(requests.length, 0);
+  now = 4000;
+  pollMusic();
+  requests.shift().reply({ ...full, pos: 4, live: true });
+  await flush();
+  assert.equal(isStation(current()), true);
+  assert.equal(current().track.ID, "");
+  now = 8000;
+  pollMusic();
+  assert.equal(requests.length, 0);
+});
 
 test("детали не переставляют локальные часы, паузу и перемотку, очередь обновляется по queue_rev", async t => {
   const { requests, current, send } = await player(t);

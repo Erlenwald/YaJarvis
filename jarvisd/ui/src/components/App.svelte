@@ -14,6 +14,7 @@
   import { S, access, coreUpdated, readJournal, readOrb, readSidebar, reload, routeRequests, showGate, speaker } from "#state/panelState.js";
   import { listenPanelEvents } from "#state/panelEvents.js";
   import { applyPanelEvent, pollMusic, refreshVolume, startPlayerSession, useHttpPlayback } from "#state/player.js";
+  import { hasPluginVolumeSubscribers, refreshPluginVolume } from "#state/pluginVolume.js";
   import { closeWizard, wizardRequest, wizOpen } from "#state/wizard.js";
 
   let { children } = $props();
@@ -232,6 +233,7 @@
     reloadOutdated();
     orb = readOrb();
     refreshVolume();
+    if (hasPluginVolumeSubscribers()) refreshPluginVolume();
     if (view === navigation) void pageRefresh?.();
     clearTimeout(fastPoll);
     if (S.speaker.talking && navigation.nav === "home" && !document.hidden) fastPoll = setTimeout(poll, 500);

@@ -84,6 +84,111 @@ class Player(panel.Fixture):
         return super().intercept(route)
 
 
+def check_station(browser, width):
+    fixture = Player()
+    other = dict(ID="two", Title="Второе радио")
+    fixture.music.update(source="radio", source_name="Радио", sources=[dict(id="radio", name="Радио")],
+                         live=True, playing=True, pos=42, dur=0, queue=1, next=[other],
+                         history=[], track=dict(ID="one", Title="Первое радио"))
+    page = browser.new_page(viewport=dict(width=width, height=800), service_workers="block")
+    page.route("**/*", fixture.intercept)
+    page.set_default_timeout(5000)
+    page.goto(panel.ORIGIN + "/player")
+    expect(page.locator("#plh .on-air")).to_have_text("В эфире")
+    expect(page.locator("#player-queue-title")).to_have_text("Другие станции")
+    for selector in ("#pl-repeat", "#pl-related", "#plh .progress .jelly"):
+        expect(page.locator(selector)).not_to_be_visible()
+    page.get_by_role("button", name="Включить «Второе радио»").click()
+    expect(page.locator("#pl-toggle")).to_be_enabled()
+    page.locator("#pl-toggle").click()
+    expect(page.locator("#plh .on-air")).to_have_text("Эфир на паузе")
+    assert [op["action"] for op in fixture.commands] == ["id", "pause"], fixture.commands
+    fixture.music.update(can_next=False, next=[], queue=0)
+    page.reload()
+    for selector in ("#pl-prev", "#pl-next"):
+        expect(page.locator(selector)).to_be_disabled()
+    expect(page.locator("#player-queue")).to_contain_text("Других станций нет")
+    page.goto(panel.ORIGIN + "/")
+    expect(page.locator("#np .on-air")).to_have_text("Эфир на паузе")
+    fixture.music.update(live=False, dur=180, playing=True, paused=False, can_next=True)
+    page.goto(panel.ORIGIN + "/player")
+    expect(page.locator("#plh .on-air")).to_have_count(0)
+    expect(page.locator("#plh .progress .jelly")).to_be_visible()
+    expect(page.locator("#pl-repeat")).to_be_visible()
+    expect(page.locator("#player-queue-title")).to_have_text("Дальше")
+    page.close()
+    print(f"Radio {width}px OK", flush=True)
+
+
+def check_volume(browser, width):
+    fixture = Player()
+    fixture.settings["music_volume"] = 40
+    fixture.routes["/api/state"].update(voice_volume_set=30, voice_volume_profile="demo")
+    page = browser.new_page(viewport=dict(width=width, height=800), service_workers="block")
+    page.route("**/*", fixture.intercept)
+    page.route("**/api/speaker/volume", lambda route: route.fulfill(json=dict(percent=route.request.post_data_json["percent"])))
+    music = page.get_by_role("slider", name="Громкость музыки")
+    voice = page.get_by_role("slider", name="Громкость голоса")
+    station = page.get_by_role("slider", name="Громкость колонки")
+    for path in ("/", "/player"):
+        for source, sources in (("youtube", [dict(id="youtube", name="YouTube")]), ("yandex", []), ("", [])):
+            fixture.music.update(source=source, sources=sources)
+            page.goto(panel.ORIGIN + path)
+            expect(voice).to_be_visible()
+            expect(station).to_be_visible()
+            if sources:
+                expect(music).to_be_visible()
+                with page.expect_request("**/api/speaker/volume") as sent:
+                    voice.press("ArrowRight")
+                assert sent.value.post_data_json == dict(target="voice", percent=35, profile="demo")
+                expect(voice).to_have_attribute("aria-valuenow", "35")
+                expect(music).to_have_attribute("aria-valuenow", "40")
+                expect(station).to_have_attribute("aria-valuenow", "55")
+            else:
+                expect(music).to_have_count(0)
+    page.close()
+    print(f"Player volume {width}px OK", flush=True)
+
+
+def check_plugin_volume(browser, width):
+    fixture = Player()
+    fixture.settings["music_volume"] = 40
+    fixture.routes["/api/state"].update(voice_volume_set=30, voice_volume_profile="demo")
+    fixture.music.update(source="demo", sources=[dict(id="demo", name="Плеер")])
+    controls = [dict(plugin=f"p{i}", id="level", label="Дополнительный выход", min=1, max=91,
+                     step=5, value=21, unit="%") for i in range(8)]
+    edits = []
+    def volume(route):
+        if route.request.method == "POST":
+            edit = route.request.post_data_json
+            edits.append(edit)
+            for c in controls:
+                if (c["plugin"], c["id"]) == (edit["plugin"], edit["id"]):
+                    c["value"] = edit["value"]
+        route.fulfill(json=dict(controls=controls))
+    for path in ("/", "/player"):
+        page = browser.new_page(viewport=dict(width=width, height=800), service_workers="block")
+        page.route("**/*", fixture.intercept)
+        page.route("**/api/panel/volume", volume)
+        page.goto(panel.ORIGIN + path)
+        picker = page.locator('#np-vol select:visible')
+        expect(picker.locator("option").filter(has_text="· p7")).to_have_count(1)
+        picker.select_option(label="Дополнительный выход · p7")
+        slider = page.get_by_role("slider", name="Дополнительный выход · p7")
+        expect(slider).to_be_visible()
+        expect(slider).to_have_attribute("aria-valuenow", "21")
+        with page.expect_request(lambda r: r.url.endswith("/api/panel/volume") and r.method == "POST"):
+            slider.press("ArrowRight")
+        expect(slider).to_have_attribute("aria-valuenow", "26")
+        assert edits == [dict(plugin="p7", id="level", value=26)], edits
+        assert controls[0]["value"] == 21
+        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+        page.close()
+        controls[7]["value"] = 21
+        edits.clear()
+    print(f"Plugin volume {width}px OK", flush=True)
+
+
 def check(browser, width):
     fixture = Player()
     errors = []
@@ -119,7 +224,8 @@ def check(browser, width):
         toggle.click()
         expect(page.locator("#plh")).to_have_attribute("data-state", state)
         assert fixture.commands[-1] == dict(action=action)
-    assert not page.locator('#plh [aria-expanded], #plh [href="/speaker#house"], #plh #pl-radio').count()
+    # Подсказки громкости и меню «Не рекомендовать» закрыты при старте.
+    assert not page.locator('#plh [aria-expanded="true"], #plh [href="/speaker#house"], #plh #pl-radio').count()
     fixture.music.update(uncensored_enabled=True, censor_target="abcdefghijk")
     page.reload()
     page.get_by_role("button", name="Пометить как зацензурированный").click()
@@ -302,6 +408,35 @@ def check(browser, width):
         assert scroll_ok in ("ok", "short"), scroll_ok
     page.close()
     print(f"Player {width}px OK", flush=True)
+
+
+def check_independent_search_scroll(browser):
+    fixture = Player()
+    rows = [dict(ID=str(n), Title=f"Запись {n}", Author="Исполнитель") for n in range(50)]
+    fixture.music.update(next=rows, queue=len(rows), track=rows[-1])
+    fixture.routes["/api/music/search"] = dict(items=rows)
+    page = browser.new_page(viewport=dict(width=1280, height=900), service_workers="block")
+    page.route("**/*", fixture.intercept)
+    page.goto(panel.ORIGIN + "/player")
+    search = page.locator(".dj-tree .dj-item", has_text="Поиск музыки")
+    search.click()
+    page.locator(".sources button", has_text="YouTube").click()
+    page.locator(".dj-pane:not([hidden]) input[placeholder]").first.fill("Тест")
+    page.get_by_role("button", name="Найти", exact=True).click()
+    results = page.locator(".dj-pane:not([hidden])").filter(has_text="Запись 49")
+    expect(results).to_be_visible()
+    results.evaluate("list => list.scrollTop = 520")
+    assert results.evaluate("list => list.scrollTop") == 520
+    page.get_by_role("button", name="Очередь", exact=True).click()
+    queue = page.locator('#player-queue ul[aria-label="Дальше"]')
+    queue.evaluate("list => list.scrollTop = 240")
+    assert queue.evaluate("list => list.scrollTop") == 240
+    search.click()
+    expect(results).to_be_visible()
+    assert results.evaluate("list => list.scrollTop") == 520
+    page.get_by_role("button", name="Очередь", exact=True).click()
+    assert queue.evaluate("list => list.scrollTop") == 240
+    page.close()
 
 
 def check_library(browser, width):
@@ -548,9 +683,13 @@ if __name__ == "__main__":
     panel.PANEL = args.panel.resolve()
     with sync_playwright() as pw:
         browser = pw.chromium.launch(channel=args.channel)
+        check_independent_search_scroll(browser)
         for width in (320, 390, 861, 1280):
             check(browser, width)
+            check_station(browser, width)
         for width in (390, 1440):
+            check_volume(browser, width)
+            check_plugin_volume(browser, width)
             check_library(browser, width)
             check_main_source(browser, width)
             check_big_liked(browser, width)

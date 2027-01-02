@@ -8,6 +8,7 @@
 //!   - ключи и ссылка VLESS обратно в браузер не отдаются — только «задан, …1234»;
 //!   - строгий CSP, запрет встраивания во фреймы.
 
+mod ambilight;
 pub(crate) mod auth;
 pub(crate) mod backup;
 pub(crate) mod sale_prep;
@@ -26,6 +27,7 @@ mod ha_bridge;
 mod ha_categories;
 mod homeassistant;
 mod home;
+mod home_provider;
 mod home_vendor;
 mod keys;
 mod mcp;
@@ -35,6 +37,7 @@ mod people;
 mod fonts;
 mod icon_packs;
 mod panel;
+mod panel_volume;
 mod theme_catalog;
 mod theme_style;
 mod plugins;
@@ -204,6 +207,7 @@ pub fn router(app: App) -> Router {
         .route_layer(middleware::from_fn_with_state(app.clone(), wake_profiles::require_plugin));
     let api = Router::new().merge(training)
         .merge(wake_check::routes())
+        .merge(ambilight::routes())
         .route("/api/state", get(state::state))
         .route("/api/hw/battery", post(device::battery))
         .route("/api/sounds", get(system_sounds::list))
@@ -261,6 +265,9 @@ pub fn router(app: App) -> Router {
         .route("/api/profiles/order", post(config::order))
         .route("/api/prompt", put(config::prompt).delete(config::delete_prompt))
         .route("/api/home", get(home::get))
+        .route("/api/home/providers", get(home_provider::providers))
+        .route("/api/home/providers/{provider}/devices/{id}/control", post(home_provider::control).layer(DefaultBodyLimit::max(4096)))
+        .route("/api/home/providers/{provider}/devices/{id}/telemetry", post(home_provider::telemetry).layer(DefaultBodyLimit::max(256)))
         .route("/api/home/zigbee/permit", post(home::permit))
         .route("/api/home/zigbee/debug", get(home::debug))
         .route("/api/home/devices/{id}", put(home::update_device).delete(home::delete_device))
@@ -314,6 +321,7 @@ pub fn router(app: App) -> Router {
         .route("/api/plugins/{id}/dialog-prompt-access", post(plugins::dialog_prompt_access))
         .route("/api/plugins/{id}/dialog-memory-access", post(plugins::dialog_memory_access))
         .route("/api/plugins/{id}/dialog-tools-access", post(plugins::dialog_tools_access))
+        .route("/api/plugins/{id}/dialog-capture-access", post(plugins::dialog_capture_access))
         .route("/api/plugins/{id}/enable", post(plugins::enable))
         .route("/api/plugins/{id}/actions/{action}", post(plugins::card_action).layer(DefaultBodyLimit::max(8192)))
         .route("/api/plugins/{id}/settings", post(plugins::settings))
@@ -399,6 +407,7 @@ pub fn router(app: App) -> Router {
         .route("/api/panel/widgets", get(panel::widgets_list))
         .route("/api/panel/widgets/plugin/{plugin_id}/{widget_id}", get(panel::widget_render))
         .route("/api/panel/widgets/plugin/{plugin_id}/{widget_id}/action", post(panel::widget_action))
+        .route("/api/panel/volume", get(panel_volume::get).post(panel_volume::set))
         .route("/api/panel/notes", get(panel::notes_list).post(panel::notes_create))
         .route("/api/panel/notes/{id}", put(panel::notes_update).delete(panel::notes_delete))
         .route("/api/panel/weather", get(panel::weather_get))
@@ -431,6 +440,10 @@ pub fn router(app: App) -> Router {
         .route("/api/wifi", get(standalone::wifi_get))
         .route("/api/wifi/scan", post(standalone::wifi_scan))
         .route("/api/wifi/connect", post(standalone::wifi_connect))
+        .route("/api/wifi/select", post(standalone::wifi_select))
+        .route("/api/wifi/policy/reconcile", post(standalone::wifi_policy_reconcile))
+        .route("/api/wifi/operation/{id}/confirm", post(standalone::wifi_confirm))
+        .route("/api/wifi/operation/{id}/cancel", post(standalone::wifi_cancel))
         .route("/api/wifi/setup", get(standalone::wifi_setup_get))
         .route("/api/wifi/setup/start", post(standalone::wifi_setup_start))
         .route("/api/wifi/setup/stop", post(standalone::wifi_setup_stop))

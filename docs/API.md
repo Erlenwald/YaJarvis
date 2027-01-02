@@ -131,7 +131,12 @@ curl -b jarvis.cookie -X PUT -H 'X-Jarvis: 1' -H 'Content-Type: application/json
 
 Ночник по расписанию (`0.11.10+`): `{"lamp_schedule": {"enabled": true, "lamp": "night", "from": "22:00", "to": "07:00"}}`. `lamp` — `night`, `lava` или `candle` (какие есть на колонке, видно в `GET /api/leds/lamp`). Как и у `night`, меняются только переданные поля. Лампа загорается в `from` и гаснет в `to`; если её выключить или сменить посреди окна, расписание до следующей границы её не трогает. После перезапуска ядра внутри окна лампа загорится снова.
 
-`POST /api/speaker/volume` ставит громкость: `{"percent": 40}`.
+`POST /api/speaker/volume` без `target` меняет общую громкость колонки: `{"percent": 40}`.
+Для музыки плагинов передайте `{"target": "music", "percent": 40}`, для ответов ассистента —
+`{"target": "voice", "percent": 30, "profile": "p1"}`. Уровни этих двух каналов ограничены 10–100%.
+Передавайте в `profile` значение `voice_volume_profile` из `GET /api/state` или `GET /api/journal`:
+при смене профиля сервер вернёт 400 и оставит настройки прежними. `voice_volume_set` — сохранённый
+уровень до ночного ограничения. Громкость музыки доступна в `settings.music_volume` состояния и `music_volume` журнала.
 
 ### Разговор и музыка
 
@@ -141,10 +146,32 @@ curl -b jarvis.cookie -X PUT -H 'X-Jarvis: 1' -H 'Content-Type: application/json
 | `POST /api/talk`, `POST /api/stop` | Без тела |
 | `POST /api/talk?mode=chat` | `0.11.10+`: режим общения — начать долгий разговор или включить его в идущем |
 | `GET`, `POST /api/mcp`, `PUT`, `DELETE /api/mcp/{id}` | `0.11.10+`: серверы MCP, подробнее в [MCP.md](MCP.md) |
+| `GET /api/events` | Поток состояния плеера и общей громкости (SSE) |
 | `GET /api/music` | Что играет, очередь, источники и исключения из рекомендаций в `blocked.artists` и `blocked.tracks` |
 | `POST /api/music` | `action`: `play` и `queue` с `query`, `pause`, `resume`, `next`, `prev`, `stop`, `seek` с `sec`, `repeat` с `mode`. Необязательное `source` выбирает сервис |
 | `POST /api/music` | `action` равен `dont_recommend` или `allow_recommend`, `kind` равен `track` или `artist`. Без имени команда относится к текущему треку. При исключении из плеера передавайте `id` текущего трека, `source` и `account` из снимка, чтобы обнаружить смену трека или аккаунта. Для возврата передайте `id` и `name` самого исключения. В ответе обновлённый снимок и `message` |
 | `GET /api/music/search?q=` | Поиск |
+
+#### События плеера
+
+Откройте `GET /api/events` с действующей сессией панели. Поток `text/event-stream`
+начинается с `snapshot` при каждом подключении. Затем приходят `track_changed`,
+`source_changed`, `playback_changed`, `position_changed`, `queue_changed` и `volume_changed`.
+Пример первого сообщения
+
+```text
+event: snapshot
+data: {"v":1,"rev":1,"volume_pct":45,"music":{"source":"demo","source_name":"Музыка","track":{"ID":"123","Title":"Название","Author":"Исполнитель"},"playing":true,"paused":false,"loading":false,"pos":0,"dur":180,"queue_rev":0}}
+
+```
+
+Применяйте весь снимок. Сервер может объединять изменения для медленного клиента.
+`rev` возрастает в пределах одного подключения. `volume_pct` — общая громкость от 0 до 100
+или `null`, если она неизвестна. Без активного источника `music` равен `null`, без трека
+`track` равен `null`. Время `pos` и `dur` указано в секундах. Между событиями плеер
+ведёт часы локально. При изменении `queue_rev`, в том числе при перестановке, запрашивайте
+очередь через `GET /api/music`. Там же доступны обложки, история и признаки прямого эфира.
+Комментарии `: ping` поддерживают соединение. После разрыва панель временно переходит на HTTP.
 
 ### Таймеры и будильники
 
@@ -170,6 +197,26 @@ curl -b jarvis.cookie -X PUT -H 'X-Jarvis: 1' -H 'Content-Type: application/json
 | `POST /api/plugins/{id}/settings` | Поля настроек плагина |
 | `POST /api/plugins/{id}/page` | `{"values": {...}, "changed": "ключ"}`: живая страница плагина. Ответ `{"fields": {...}}`, с `0.11.10` ещё `refresh_s`, если плагин просит обновлять её сам |
 | `DELETE /api/plugins/{id}` | Удалить |
+
+### Wi-Fi: сохранённые профили и смена сети
+
+Требуется вход по паролю панели. Получите актуальные данные через `GET /api/wifi`:
+`status` (текущая сеть и настоящий IPv4), `networks` (runtime-профили с `id`, SSID, BSSID и флагами), `revision`, `manager_supported`, `add_supported`, `add_https_required`, `policy` и `operation`. Ревизии непрозрачны, не содержат паролей; получайте новый снимок перед изменением. `policy.revision` относится только к правилам автоподключения.
+
+| Метод | Тело запроса / результат |
+|---|---|
+| `POST /api/wifi/scan` | `{networks: [...]}`; сканирование только при свободном интерфейсе |
+| `POST /api/wifi/select` | `{id, revision}`; временный выбор сохранённого профиля |
+| `POST /api/wifi/connect` | `{ssid, psk, revision, security, hidden?}`; новый профиль. `security` — `open` (пустой `psk`) или `wpa-psk`. `hidden` — явно выбранная скрытая сеть, по умолчанию `false` |
+| `POST /api/wifi/operation/{id}/confirm` или `/cancel` | Без тела; принятие решения по текущей операции |
+| `DELETE /api/wifi/{id}` | `{revision, confirm: true}`; только нетекущий и не последний профиль |
+| `POST /api/wifi/policy/reconcile` | `{revision: policy.revision, policy: "current_only" \| "restore_saved", confirm: true}`; только разрешённый действием `policy.can_*` вариант |
+
+Прямое создание любого профиля требует HTTPS с проверенным сертификатом и `add_supported: true`. При `add_https_required: true` откройте панель по HTTPS; поиск сетей и выбор сохранённых профилей возможны по HTTP. TLS, завершённый обратным прокси, не подходит, если YaJarvis не видит собственного TLS-соединения; forwarded-заголовки намеренно не считаются подтверждением TLS. Не передавайте Wi-Fi-пароль в HTTP, URL или журналы. Если HTTPS недоступен, используйте отдельный штатный режим YaJarvis-Setup (5 нажатий кнопки микрофона); это не HTTPS-сессия веб-панели. Старый клиент `connect` без поля `revision` и явного `security`, а также `DELETE` без тела с ревизией и подтверждением больше не поддерживаются.
+
+Для `select` и `connect` код `202` означает только принятие запроса. Следите за `operation.phase` через `GET /api/wifi`: `connecting`, `awaiting_confirmation`, `confirmed`, `rolling_back`, `rolled_back`, `failed`. IP может измениться: откройте панель заново, проверьте фактическое соединение с целью и подтвердите операцию. Не повторяйте POST при потере ответа. Без подтверждения колонка пытается вернуться к прежней сети; если это не удалось, используйте штатную настройку. Операция хранится в памяти процесса, не переживает его перезапуск.
+
+`current_only` записывает текущую сеть как единственную автоматически выбираемую, остальные профили и пароли остаются для ручного подключения. `restore_saved` переносит текущие дисковые флаги в runtime, **не отменяет** ранее записанные правила. Если это отключит текущую сеть, действие недоступно. При `runtime_flags_differ` выберите разрешённое действие; при `runtime_profiles_differ` после частичного удаления не повторяйте запрос, обновите список и решите, как восстановить сохранённые профили (ручная перезагрузка перечитывает диск, но прерывает связь). Автоматического перезапуска нет.
 
 ## Что может измениться
 

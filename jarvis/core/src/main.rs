@@ -19,6 +19,7 @@ mod buttons;
 mod sounds;
 mod speech_parts;
 mod speakervol;
+mod character_rotation;
 mod cmdspot;
 mod counter;
 mod deferred;
@@ -50,6 +51,7 @@ mod journal;
 mod rnnt;
 mod offline_voice;
 mod own_voice;
+mod ambilight;
 mod led;
 mod led_face;
 mod led_midi;
@@ -88,6 +90,7 @@ mod session;
 mod settings;
 mod stopwatch;
 mod timers;
+mod tone;
 mod tools;
 mod updates;
 mod telemetry;
@@ -101,6 +104,8 @@ mod watchdog;
 mod training_io;
 mod web;
 mod wifi;
+mod wifi_manager;
+mod wifi_psk;
 mod wifi_ap;
 
 use serde_json::{Value, json};
@@ -507,7 +512,8 @@ fn info(store: &settings::Store) -> Value {
                "model": hardware::station_model().id, "assistant": p.name, "voice_command_profile": true,
                "dialog_prompt": true, "dialog_prompt_options": true, "dialog_listen_profile": true,
                "dialog_rephrase": true, "dialog_rephrase_profile": true,
-               "dialog_cancel_announcement": true, "profiles_list": true, "journal_append": true, "notify": true})
+               "dialog_cancel_announcement": true, "dialog_capture": true,
+               "profiles_list": true, "journal_append": true, "notify": true})
     })
 }
 
@@ -790,6 +796,10 @@ async fn run(f: Flags, store: settings::Store) {
             ..Default::default()
         }
     };
+    #[cfg(target_os = "linux")]
+    if hardware::station_model().id == "station3" {
+        ambilight::init(&f.data);
+    }
     let host = plugins::Host::new(f.data.clone(), hooks);
     let _ = host_cell.set(Arc::downgrade(&host));
     host.start_volume_events();
@@ -896,6 +906,20 @@ async fn run(f: Flags, store: settings::Store) {
             tokio::time::sleep(std::time::Duration::from_secs(40)).await;
             led_scene::prefetch_weather().await;
         });
+    }
+    {
+        // Вызовы могут приходить с потока подсветки вне Tokio.
+        let sink = Arc::downgrade(&host);
+        let listener = sink.clone();
+        let rt = tokio::runtime::Handle::current();
+        leds.set_event_sink(
+            move |payload| {
+                let Some(host) = sink.upgrade() else { return };
+                let _guard = rt.enter();
+                host.emit_event(payload);
+            },
+            move || listener.upgrade().is_some_and(|host| host.has_mood_listener()),
+        );
     }
     leds.make_global();
     #[cfg(target_os = "linux")]
@@ -1085,17 +1109,21 @@ async fn run(f: Flags, store: settings::Store) {
         })
     });
     tools.music_fast = Some({
-        let (music, host) = (music.clone(), host.clone());
+        let (music, host, store) = (music.clone(), host.clone(), store.clone());
         Arc::new(move |text| {
-            let (music, host) = (music.clone(), host.clone());
+            let (music, host, store) = (music.clone(), host.clone(), store.clone());
             Box::pin(async move {
-                if music.phone.playing()
-                    && let Some(speakervol::VolumeAction::Step(d)) = speakervol::parse_volume_command(&text)
-                {
-                    if !speakervol::claim_step(d) { return Some(String::new()); }
-                    if let Some(step) = music.phone.volume_step(d).await {
-                        return Some(step.reply());
+                match music.volume_action(&text) {
+                    Some(speakervol::VolumeAction::Channel(change)) => {
+                        return Some(change.reply(change.spoken(&store)));
                     }
+                    Some(speakervol::VolumeAction::Step(d)) if music.phone.playing() => {
+                        if !speakervol::claim_step(d) { return Some(String::new()); }
+                        if let Some(step) = music.phone.volume_step(d).await {
+                            return Some(step.reply());
+                        }
+                    }
+                    _ => {}
                 }
                 music.control(&host, &text).await
             })
@@ -1381,8 +1409,9 @@ async fn run(f: Flags, store: settings::Store) {
     engine.run(det);
     mic_stats::spawn_watch(store.clone());
     dns::init(store.clone(), f.data.clone());
-    mp3_stream::set_eq(store.with(|s| s.music_eq));
     mp3_stream::set_room(store.with(|s|s.room_eq));
+    tone::apply(&store);
+    tone::watch(store.clone());
     log::info!("запуск: готовлю веб-панель");
     wake_prep::start(timers.clone(), store.clone(), host.clone(), engine.clone());
     let app = web::Web::new(store.clone(), host.clone(), proxy, f.data.clone(), engine, timers, bio);
@@ -1600,6 +1629,7 @@ async fn run(f: Flags, store: settings::Store) {
         });
     }
     tokio::spawn(counter::run(store.clone(), f.data.clone()));
+    tokio::spawn(character_rotation::run(store.clone()));
     if let Err(e) = web::serve(app, &f.listen, f.listen_explicit).await {
         log::info!("веб-настройки: {e}");
         host.stop_all().await;

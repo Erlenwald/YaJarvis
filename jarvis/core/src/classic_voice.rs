@@ -5,6 +5,7 @@ use tokio::sync::mpsc;
 use serde_json::{Value,json};
 mod cloud_stt;
 mod streaming;
+mod native_vad;
 use streaming::{Candidate, Recognition};
 
 use base64::{Engine as _,engine::general_purpose::STANDARD as B64};
@@ -296,6 +297,7 @@ impl Classic {
         }).collect();
         let actor=me.clone();let silence_s=profile.effective_stt_silence_s();let boost_db=settings.mic_boost_db;let barge=settings.voice_barge_in;let context=Arc::new(Context{host,tools,settings,profile,instructions,phrase,speaker,history:Mutex::new(history),gemini_pool,proxy,prompt_access:context_access});
         rt.spawn(async move {
+            let mut gate = native_vad::Gate::new(&context.host.data_dir, context.settings.classic_native_vad);
             let mut vad=Capture::boosted(silence_s,initial_background,boost_db);
             // Ответ (`tasks`) живёт, пока не распознана новая фраза: шум сам по себе его не отменяет (#238).
             let mut tasks=tokio::task::JoinSet::new();
@@ -317,6 +319,7 @@ impl Classic {
                     stream.take();
                     actor.discard_capture(&mut input);
                     frames.clear();
+                    gate.reset();
                     vad.reset_stream();
                     recovering = true;
                     actor.dialog.finish_turn("stream_capture_overflow");
@@ -339,6 +342,8 @@ impl Classic {
                         if !actor.streaming_stt {
                             // abort_all не ждёт Drop у Sounding. Следующий кадр уже относится к новой фразе.
                             actor.sounding.store(false, Ordering::SeqCst);
+                            gate.reset();
+                            if gate.enabled() { frames.clear(); }
                             vad.begin_barge_capture(boost_db);
                         }
                     }
@@ -375,6 +380,7 @@ impl Classic {
                             stream.take();
                             pending_phrase = None;
                             frames.clear();
+                            gate.reset();
                             vad.reset_stream();
                             if actor.sounding.load(Ordering::SeqCst) {
                                 actor.interrupted.store(true, Ordering::SeqCst);
@@ -445,6 +451,7 @@ impl Classic {
                     if actor.streaming_stt {
                         vad.expect_stream_echo(frames.echo_span(echo), &mut stream);
                         if actor.sounding.load(Ordering::SeqCst) {
+                            gate.reset();
                             if vad.feed_during_playback(&pcm, barge, boost_db) {
                                 // Сохраняем preroll, но оставляем speaking=false, чтобы следующий кадр
                                 // открыл потоковый STT через обычный путь `started` (#384).
@@ -466,6 +473,8 @@ impl Classic {
                     } else {
                         vad.expect_echo(actor.reply_echo.swap(0, Ordering::SeqCst));
                         if actor.sounding.load(Ordering::SeqCst) {
+                            gate.reset();
+                            if gate.enabled() { frames.clear(); }
                             // Пока ответ льётся в плеер, тихое остаточное эхо после AEC3 не должно
                             // обрывать потоковый TTS и слать пустые куски в STT. Перебивание срабатывает
                             // либо по speech_onset() от double-talk детектора ядра, либо по устойчивой громкой речи.
@@ -482,7 +491,7 @@ impl Classic {
                     }
                     let mut remaining = pcm.as_slice();
                     'input: while !remaining.is_empty() {
-                        let chunk = if actor.streaming_stt {
+                        let chunk = if actor.streaming_stt || gate.enabled() {
                             let Some(frame) = frames.next(&mut remaining) else { break };
                             frame
                         } else {
@@ -498,13 +507,32 @@ impl Classic {
                         let was_confirmed = was_speaking && vad.voiced_frames >= 2;
                         let (started, finished) = vad.feed_chunks(chunk);
                         let confirmed = (vad.speaking && vad.voiced_frames >= 2) || !finished.is_empty();
+                        // A detector may confirm several frames after energy onset.
+                        // Preserve the entire prefix and signal the first acceptance once.
+                        let mut barge_start = if actor.streaming_stt { confirmed && !was_confirmed } else { started };
+                        let verified = if gate.enabled() {
+                            if started { gate.start(vad.speech.len().saturating_sub(chunk.len())); }
+                            let (accepted, onset) = if confirmed {
+                                gate.verify(finished.first().unwrap_or(&vad.speech),
+                                    finished.first().map(|_| vad.silence_limit)).await
+                            } else { (false, false) };
+                            barge_start = onset;
+                            if !vad.speaking && (was_speaking || !finished.is_empty()) {
+                                gate.reset();
+                                if !accepted {
+                                    stream.take();
+                                    continue;
+                                }
+                            }
+                            accepted
+                        } else { true };
                         if actor.streaming_stt {
                             // Trim in batches instead of shifting the buffer every 20 ms.
                             if vad.preroll.len() > streaming::MAX_PREROLL {
                                 let keep = streaming::MAX_PREROLL - PREROLL;
                                 vad.preroll.drain(..vad.preroll.len() - keep);
                             }
-                            if stream.should_open(started, confirmed, pending_phrase.is_some()) {
+                            if stream.should_open(started, confirmed && verified, gate.enabled() || pending_phrase.is_some()) {
                                 actor.dialog.flow.hit(crate::flow::Event::Stream);
                                 if pending_phrase.take().is_some() {
                                     hearing.abort_all();
@@ -539,11 +567,10 @@ impl Classic {
                                 stream.take();
                             }
                         }
-                        if vad.speaking && (!actor.streaming_stt || confirmed) {
+                        if verified && vad.speaking && (!actor.streaming_stt || confirmed) {
                             actor.dialog.confirmed_speech(std::time::Instant::now());
                         }
-                        let barge_start = if actor.streaming_stt { confirmed && !was_confirmed } else { started };
-                        if barge_start && barge && actor.sounding.load(Ordering::SeqCst) {
+                        if verified && barge_start && barge && actor.sounding.load(Ordering::SeqCst) {
                             tasks.abort_all();
                             actor.generation.fetch_add(1,Ordering::SeqCst);
                             actor.interrupted.store(true,Ordering::SeqCst);
@@ -727,6 +754,14 @@ impl Classic {
             return Ok(());
         }
         crate::engine::emit_dialog_event_for(&context.host, "dialog.thinking", &context.profile, json!({"text": text}));
+        if context.tools.child_limit().is_none()
+            && let Some((owner, answer)) = context.host.voice_captured_command(command, &context.profile.id).await
+        {
+            self.dialog.annotate(&owner, &answer);
+            self.speak(context, &answer, generation).await?;
+            self.dialog.finish_turn("");
+            return Ok(());
+        }
         if crate::bluetooth::asks_status(command) {
             let answer = crate::bluetooth::status_reply().await;
             self.dialog.annotate("Bluetooth", &answer);
@@ -801,7 +836,8 @@ impl Classic {
         if let Some(question)=crate::fastcmd::clarification(command) {
             self.dialog.annotate("уточнение",question);self.speak(context,question,generation).await?;self.dialog.finish_turn("");return Ok(());
         }
-        if let Some(control)=&context.tools.music_fast {
+        let volume_question = text.trim_end().ends_with('?') && crate::speakervol::parse_volume_command(command).is_some();
+        if !volume_question && let Some(control)=&context.tools.music_fast {
             let answer=control(command.to_string()).await;
             if let Some(answer) = answer {
                 if !answer.is_empty() {
@@ -868,9 +904,10 @@ impl Classic {
                     } else {
                         crate::bluetooth::disable().unwrap_or_else(|e| format!("Bluetooth: {e}"))
                     }
-                } else if let Some(va) = crate::speakervol::parse_volume_command(command) {
+                } else if !volume_question && let Some(va) = crate::speakervol::parse_volume_command(command).map(|v| v.capped_with_store(context.tools.child_limit(), &context.tools.store)) {
                     let cue = crate::sounds::Sound::for_volume_action(va);
                     let answer = match va {
+                        crate::speakervol::VolumeAction::Channel(change) => change.reply(change.spoken(&context.tools.store)),
                         crate::speakervol::VolumeAction::Mute(m) => {
                             if crate::speakervol::set_mute(m).is_err() {
                                 "Не удалось переключить звук.".to_string()
