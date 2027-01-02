@@ -155,7 +155,7 @@ pub fn vol() -> i64 {
 
 /// Громкость колонки для панели: уровень 0..10 и проценты 0..100 (-1 — неизвестна).
 pub fn vol_pair() -> (i64, i64) {
-    match crate::speakervol::speaker_percent() {
+    match crate::speakervol::panel_percent() {
         Some(pct) => ((pct + 5) / 10, pct),
         None => (-1, -1),
     }

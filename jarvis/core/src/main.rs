@@ -1145,7 +1145,7 @@ async fn run(f: Flags, store: settings::Store) {
     );
     #[cfg(unix)]
     speakervol::restore_saved_volume(&f.data, !store.with(|s| s.standalone_no_alice));
-    tokio::task::spawn_blocking(speakervol::init_panel_volume);
+    tokio::spawn(speakervol::watch_panel_volume());
     #[cfg(unix)]
     if store.with(|s| s.standalone_no_alice) {
         led::clear_boot_ring();
@@ -1495,6 +1495,8 @@ async fn run(f: Flags, store: settings::Store) {
                     }
                     let next = speakervol::step_volume_fine(delta);
                     app.engine.volume_step_feedback(next, delta);
+                } else {
+                    speakervol::request_panel_volume();
                 }
             }
             buttons::ButtonAction::RingScrub { offset, fresh, apply } => {

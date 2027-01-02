@@ -142,7 +142,7 @@ export function startPlayerSession(signal) {
 }
 
 export function applyPanelEvent({ music: next, volume_pct }, type) {
-  setLiveVolume(volume_pct);
+  setLiveVolume(volume_pct, type === "snapshot" || type === "volume_changed");
   refreshVolume();
   const previous = live;
   live = next;

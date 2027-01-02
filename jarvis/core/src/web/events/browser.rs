@@ -36,7 +36,8 @@ async fn panel_playback_browser() {
         while let Some(line) = lines.next_line().await.unwrap() {
             let cmd: Value = serde_json::from_str(&line).unwrap();
             if let Some(pct) = cmd["volume"].as_i64() {
-                crate::speakervol::publish_volume(pct);
+                let line = format!("glagol: Changed volume to {:.2} by user", pct as f64 / 100.0);
+                crate::speakervol::observe_panel_volume(&line);
             } else {
                 app.engine.music.event_from(
                     cmd["provider"].as_str().unwrap(),

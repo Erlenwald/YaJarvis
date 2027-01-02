@@ -69,7 +69,7 @@ struct Client<F> {
     app: App,
     valid: F,
     sessions: watch::Receiver<()>,
-    volume: watch::Receiver<Option<i64>>,
+    volume: watch::Receiver<crate::speakervol::PanelVolume>,
     music: watch::Receiver<()>,
     previous: Option<Snapshot>,
     rev: u64,
@@ -94,7 +94,7 @@ impl<F: Fn(&App) -> bool> Client<F> {
             let current = Snapshot {
                 v: 1,
                 rev: self.rev + 1,
-                volume_pct: *self.volume.borrow_and_update(),
+                volume_pct: self.volume.borrow_and_update().pct,
                 music: self.app.engine.music.panel_state(),
                 at: Instant::now(),
             };

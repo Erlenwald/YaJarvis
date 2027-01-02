@@ -18,13 +18,17 @@ export function refreshRoute() {
 }
 
 // GET /state и /journal могут завершиться уже после события или команды.
-let liveVolume = false;
+let streamVolume = null;
+let volumeRead = 0;
+let appliedRead = 0;
 export let volumeRevision = 0;
 
-export function setLiveVolume(percent) {
-  if (percent == null && !liveVolume) return;
-  liveVolume = percent != null;
-  if (liveVolume) {
+export function setLiveVolume(percent, explicit = false) {
+  // У трека и позиции в снимке может повторяться старый уровень.
+  // Такие события не отменяют ни свежий замер, ни ответ на движение ползунка.
+  if (!explicit && percent === streamVolume) return;
+  streamVolume = percent;
+  if (percent != null) {
     S.speaker.volume_pct = percent;
     S.speaker.volume = Math.round(percent / 10);
   }
@@ -38,8 +42,21 @@ export function acceptVolumeReply(revision, result) {
   volumeRevision++;
 }
 
-export async function reload(signal) {
+// /state и /journal читаются параллельно. Более ранний запрос может
+// завершиться последним даже без SSE. Не отменяем при этом оптимистичный POST.
+function volumeReader() {
   const revision = volumeRevision;
+  const order = ++volumeRead;
+  return percent => {
+    if (revision !== volumeRevision || order < appliedRead ||
+        !Number.isFinite(percent) || percent < 0 || percent > 100) return false;
+    appliedRead = order;
+    return true;
+  };
+}
+
+export async function reload(signal) {
+  const accept = volumeReader();
   const state = await api("GET", "/api/state", undefined, { signal });
   state.live_voices ||= [];
   state.prompts ||= [];
@@ -52,7 +69,9 @@ export async function reload(signal) {
   state.grok_voice_groups ||= [];
   state.chatgpt ||= {};
   state.sys ||= {};
-  if (S && (liveVolume || revision !== volumeRevision)) {
+  if (accept(state.speaker.volume_pct)) {
+    state.speaker.volume = Math.round(state.speaker.volume_pct / 10);
+  } else if (S) {
     state.speaker.volume = S.speaker.volume;
     state.speaker.volume_pct = S.speaker.volume_pct;
   }
@@ -64,7 +83,7 @@ export async function reload(signal) {
 export let coreUpdated = false;
 
 export async function readJournal(signal) {
-  const revision = volumeRevision;
+  const accept = volumeReader();
   const data = await api("GET", "/api/journal", undefined, { signal });
   coreUpdated = !!(data.version && S.version && data.version !== S.version);
   journal = data.items || [];
@@ -75,9 +94,9 @@ export async function readJournal(signal) {
   S.speaker.talking = data.talking;
   S.speaker.chat = !!data.chat;
   S.speaker.phase = data.phase || "";
-  if (!liveVolume && revision === volumeRevision) {
-    if (data.volume != null && data.volume >= 0) S.speaker.volume = data.volume;
-    if (data.volume_pct != null && data.volume_pct >= 0) S.speaker.volume_pct = data.volume_pct;
+  if (accept(data.volume_pct)) {
+    S.speaker.volume_pct = data.volume_pct;
+    S.speaker.volume = Math.round(data.volume_pct / 10);
   }
   if ((data.last_profile || null) !== (S.last_profile || null)) {
     S.last_profile = data.last_profile || null;

@@ -172,3 +172,48 @@ test("поздние journal, state и POST не откатывают громк
   assert.equal(S.speaker.volume_pct, 25);
   assert.equal(S.speaker.mic, true);
 });
+
+test("при открытом SSE свежий замер исправляет пропущенную громкость, трек её не откатывает", async t => {
+  const { requests, send } = await player(t);
+  send("snapshot", song, 40);
+  const poll = readJournal();
+  send("position_changed", { ...song, pos: 25 }, 40);
+  requests.at(-1).reply({ volume_pct: 55 });
+  await poll;
+  assert.equal(S.speaker.volume_pct, 55);
+  assert.equal(S.speaker.volume, 6);
+  send("track_changed", { ...song, track: { ...song.track, ID: "b" } }, 40);
+  assert.equal(S.speaker.volume_pct, 55);
+  send("volume_changed", song, 40);
+  assert.equal(S.speaker.volume_pct, 40);
+  const state = reload();
+  requests.at(-1).reply({ speaker: { volume_pct: 0, volume: 0 } });
+  await state;
+  assert.equal(S.speaker.volume_pct, 0);
+  send("playback_changed", song, 35);
+  assert.equal(S.speaker.volume_pct, 35);
+});
+
+test("ответы state и journal в обратном порядке не перетирают более свежий замер", async t => {
+  const { requests, send } = await player(t);
+  send("snapshot", null, 40);
+  for (const [first, second] of [[reload, readJournal], [readJournal, reload]]) {
+    const old = first();
+    const fresh = second();
+    const reply = (r, pct) => r.reply({ speaker: { volume_pct: pct }, volume_pct: pct });
+    reply(requests.at(-1), 55);
+    await fresh;
+    reply(requests.at(-2), 20);
+    await old;
+    assert.equal(S.speaker.volume_pct, 55);
+    assert.equal(S.speaker.volume, 6);
+  }
+  setVolume(35);
+  const poll = readJournal();
+  requests.at(-1).reply({ volume_pct: 55 });
+  await poll;
+  requests.at(-2).reply({ volume: 4, percent: 35 });
+  await flush();
+  send("track_changed", song, 40);
+  assert.equal(S.speaker.volume_pct, 35);
+});

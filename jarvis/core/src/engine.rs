@@ -8920,7 +8920,9 @@ impl Engine {
         let last_volume = std::sync::Mutex::new(None::<i64>);
         self.leds.set_alice_timer(alice::last_display_timer());
         alice::follow_logs(vec![
+            ("/data/quasar/daemons_logs/glagold.log", Box::new(crate::speakervol::observe_panel_volume)),
             (alice::MAIND_LOG, Box::new(move |line| {
+                crate::speakervol::observe_panel_volume(line);
                 let Some(e) = w1.upgrade() else { return };
                 if let Some(shown) = alice::display_timer(line) {
                     e.leds.set_alice_timer(shown);
@@ -8931,6 +8933,7 @@ impl Engine {
                 }
                 e.observe_alice_interaction(line, Instant::now());
                 if let Some((volume, button)) = parse_alice_volume(line) {
+                    crate::speakervol::request_panel_volume();
                     e.leds.lend_lamp(Some(ALICE_RING_VOLUME));
                     let before = last_volume.lock().unwrap().replace(volume);
                     let dir = if before.is_some_and(|old| volume < old) { -1 } else { 1 };

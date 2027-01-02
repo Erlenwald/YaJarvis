@@ -15,6 +15,7 @@ const errors = [];
 let connections = 0;
 let rev = 1;
 let volume = 45;
+let measured;
 let available = true;
 let journals = 0;
 let seeks = 0;
@@ -47,7 +48,7 @@ const server = createServer(async (req, res) => {
   if (path === "/api/state") return json({ settings: { onboarded: true }, speaker: { volume_pct: 10 }, panel: {}, keys: {} });
   if (path === "/api/journal") {
     journals++;
-    return json({ mic: true, volume_pct: 15 });
+    return json({ mic: true, volume_pct: measured ?? volume });
   }
   if (path === "/api/music") {
     if (req.method === "POST") {
@@ -99,12 +100,12 @@ async function run() {
       const node = document.querySelector(selector);
       return node && (node.dataset.v ?? node.textContent) === value;
     }, [selector, value]);
+    const level = percent => page.waitForFunction(p => document.querySelector("#vol-big")?.textContent === p + "%", percent);
     for (const prefix of ["np", "pl"]) {
       const card = prefix === "np" ? "#np" : "#plh";
       const title = "#" + prefix + "-title";
       const clock = "#" + prefix + "-cur";
       const art = card + " img.ok";
-      const level = percent => page.waitForFunction(p => document.querySelector("#vol-big")?.textContent === p + "%", percent);
       await check(title, "Трек 1");
       await page.waitForSelector(art, { state: "attached" });
       assert.equal(connections, 1);
@@ -181,6 +182,16 @@ async function run() {
       assert.equal(seeks, before + 1);
       if (prefix === "np") await page.locator("#np-cover").click();
     }
+    // Алиса изменила уровень сама. Поток продолжает передавать события трека.
+    measured = 55;
+    await level(55);
+    send("position_changed");
+    await wait(100);
+    await level(55);
+    measured = undefined;
+    volume = 30;
+    send("volume_changed");
+    await level(30);
     assert.ok(journals >= 2);
     available = false;
     music = track("5");
