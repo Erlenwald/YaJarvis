@@ -2,6 +2,7 @@
 //! Модули Rust включаются при сборке, Lua исполняется в песочнице внутри ядра.
 
 pub mod access;
+pub(crate) mod skills;
 pub mod catalog;
 mod notes;
 pub mod card;
@@ -533,6 +534,8 @@ pub struct Page {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Manifest {
+    #[serde(skip)]
+    pub(crate) skills: Vec<std::sync::Arc<skills::Skill>>,
     /// A word already recognized by the station command spotter.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub wake_phrase: String,
@@ -907,6 +910,8 @@ pub struct PluginState {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub dialog_tools_allowed: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub dialog_capture_allowed: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub dialog_prompt_allowed: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub dialog_start_allowed: bool,
@@ -935,7 +940,7 @@ pub struct PluginState {
 
 impl Default for PluginState {
     fn default() -> Self {
-        PluginState { dialog_memory_allowed: false, dialog_tools_allowed: false, dialog_prompt_allowed: false, dialog_start_allowed: false, approved_prefixes: Vec::new(), wake_access: None, removed: false, enabled: true, source: "file".into(), official: false, installed_at: now_rfc3339(), auto_update: false, access_note: String::new(), verified: String::new(), settings: Map::new() }
+        PluginState { dialog_memory_allowed: false, dialog_tools_allowed: false, dialog_capture_allowed: false, dialog_prompt_allowed: false, dialog_start_allowed: false, approved_prefixes: Vec::new(), wake_access: None, removed: false, enabled: true, source: "file".into(), official: false, installed_at: now_rfc3339(), auto_update: false, access_note: String::new(), verified: String::new(), settings: Map::new() }
     }
 }
 
@@ -1190,6 +1195,14 @@ impl Runtime {
             Runtime::Builtin(_) | Runtime::Official(_) => {}
         }
     }
+    /// Событие системного API для Rust-плагина `api: 2` (без ожидания ответа).
+    pub fn push_event(&self, method: &'static str, params: Value) {
+        match self {
+            Runtime::Process(n) => n.push_event(method, params),
+            Runtime::Official(n) => n.push_event(method, params),
+            _ => {}
+        }
+    }
     pub fn status(&self) -> String {
         match self {
             Runtime::Builtin(_) => "Встроен в ядро".into(),
@@ -1216,6 +1229,7 @@ impl Runtime {
     pub async fn uninstall(&self, api: i64) -> Result<(), String> {
         match self {
             Self::Process(n) if api >= 2 => n.request("uninstall", Value::Null, UNINSTALL_WAIT).await.map(|_| ()),
+            Self::Official(n) if api >= 2 => n.request("uninstall", Value::Null, UNINSTALL_WAIT).await.map(|_| ()),
             #[cfg(feature = "lua")]
             Self::Lua(n) => n.uninstall().await.map(|_| ()),
             _ => Ok(()),
@@ -1382,6 +1396,7 @@ pub struct Plugin {
 
 #[derive(Default)]
 pub struct Inner {
+    capture: Option<Arc<dialog_access::CaptureLease>>,
     pub plugins: BTreeMap<String, Plugin>,
     pub state: BTreeMap<String, PluginState>,
 }
@@ -1837,6 +1852,10 @@ impl Host {
             (m, dir, settings)
         };
         let mut initial = None;
+        let mut m = m;
+        m.skills = if ["tools", "tools.skills"].iter().all(|right| m.permissions.iter().any(|p| p == right)) {
+            skills::load(&dir, id)
+        } else { Vec::new() };
         let res: Result<Runtime, String> = match m.kind.as_str() {
             "rust" if modules::built_in(&m.id) => {
                 if self.official(id) {
@@ -1951,6 +1970,9 @@ impl Host {
                 None => (None, None),
             };
             self.sync_wake_training(&g);
+            if g.capture.as_ref().is_some_and(|c| c.plugin == id) {
+                g.capture = None;
+            }
             (rt, music_manifest, vpn)
         };
         if let Some(rt) = rt {
@@ -3039,6 +3061,7 @@ impl Host {
                 o.insert("dialog_prompt_allowed".into(), st.dialog_prompt_allowed.into());
                 o.insert("dialog_memory_allowed".into(), st.dialog_memory_allowed.into());
                 o.insert("dialog_tools_allowed".into(), st.dialog_tools_allowed.into());
+                o.insert("dialog_capture_allowed".into(), st.dialog_capture_allowed.into());
                 o.insert("running".into(), rt.as_ref().is_some_and(Runtime::running).into());
                 o.insert("auto_update".into(), st.auto_update.into());
                 if !st.access_note.is_empty() {
