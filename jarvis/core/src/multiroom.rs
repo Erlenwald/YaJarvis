@@ -520,6 +520,7 @@ async fn serve(g: &Arc<Group>) -> io::Result<()> {
 }
 
 fn convert(raw: &[u8], side: Side, eq: &mut MusicEq, mono: bool) -> Vec<u8> {
+    eq.before = None;
     eq.refresh();
     let mut out = Vec::with_capacity(raw.len());
     for x in raw.chunks_exact(4) {
@@ -527,7 +528,7 @@ fn convert(raw: &[u8], side: Side, eq: &mut MusicEq, mono: bool) -> Vec<u8> {
             i16::from_le_bytes([x[0], x[1]]) as f32,
             i16::from_le_bytes([x[2], x[3]]) as f32,
         );
-        let (l, r) = eq.process(l, r);
+        let (l, r) = eq.process_pcm(l, r);
         if mono {
             out.extend_from_slice(&(((l + r) * 0.5) as i16).to_le_bytes());
         } else {
@@ -638,6 +639,7 @@ async fn receive(g: &Group, host: Ipv4Addr) -> io::Result<()> {
         }
         last_at = at;
         let mono = helper.is_some() && last_bt_pcm.is_none();
+        eq.bluetooth = last_bt_pcm.is_some();
         let pcm = convert(&pkt[9..], side, &mut eq, mono);
         wait_until(at).await;
         if !mono && last_bt_pcm.is_none() {
@@ -891,7 +893,12 @@ impl PluginOutput {
         result.map_err(|e| format!("Bluetooth: {e}"))
     }
 
+    #[cfg(test)]
     pub(crate) async fn route(slot: &mut Option<Self>, request: Value) -> Result<Value, String> {
+        Self::route_for("", slot, request).await
+    }
+
+    pub(crate) async fn route_for(id: &str, slot: &mut Option<Self>, request: Value) -> Result<Value, String> {
         use base64::{Engine, engine::general_purpose::STANDARD as B64};
         let raw = request["pcm"].as_str().filter(|s| s.len() <= 30720).ok_or("PCM")?;
         let gain = match request.get("gain_percent") {
@@ -953,6 +960,7 @@ impl PluginOutput {
         let Some(output) = slot else {
             return Ok(bt_device.map_or(Value::Null, |dev| json!({"active": false, "device": dev})));
         };
+        output.eq.bluetooth = bt_device.is_some();
         let mut bytes = B64.decode(raw).map_err(|_| "PCM")?;
         if bytes.len() < 4 || bytes.len() % 4 != 0 {
             return Err("PCM".into());
@@ -965,7 +973,9 @@ impl PluginOutput {
             if tap_music.tap {
                 output.tap.send(&bytes, 0);
             }
+            output.eq.before = Some(crate::tone::plugin_gain(id, gain));
             output.eq.process_s16le(&mut bytes);
+            if gain == 0 { bytes.fill(0); } // хвост фильтра тоже должен замолчать
             local = bytes;
             false
         };
@@ -1101,6 +1111,7 @@ mod tests {
 
     #[test]
     fn stereo_roles_and_mono_output() {
+        let _one = crate::tone::tests::ONE.blocking_lock();
         let mut eq = MusicEq::new();
         let input = [12, 0, 20, 0];
         assert_eq!(Side::Left.other().split(12., 20.), (20., 20.));
@@ -1159,6 +1170,7 @@ mod plugin_gain_tests {
 
     #[tokio::test]
     async fn independent_streams_do_not_share_gain_or_reset_each_other() {
+        let _one = crate::tone::tests::ONE.lock().await;
         let (mut a, mut b) = (None, None);
         for (slot, gain, expected) in [
             (&mut a, 50, "9AEM/g=="),
@@ -1175,7 +1187,20 @@ mod plugin_gain_tests {
     }
 
     #[tokio::test]
+    async fn muted_packet_is_silent_even_with_filter_history() {
+        let _one = crate::tone::tests::ONE.lock().await;
+        crate::tone::set(&Default::default(), [6; 9], false);
+        let mut slot = None;
+        let first = PluginOutput::route_for("a", &mut slot, json!({"pcm":"6AMY/A==","gain_percent":50})).await.unwrap();
+        let muted = PluginOutput::route_for("a", &mut slot, json!({"pcm":"6AMY/A==","gain_percent":0})).await.unwrap();
+        crate::tone::set(&Default::default(), [0; 9], false);
+        assert_ne!(first["pcm"], "AAAAAA==");
+        assert_eq!(muted["pcm"], "AAAAAA==");
+    }
+
+    #[tokio::test]
     async fn gain_is_local_to_one_packet() {
+        let _one = crate::tone::tests::ONE.lock().await;
         let mut slot = None;
         for gain in [-1, 101, 999] {
             assert!(PluginOutput::route(&mut slot, json!({"pcm":"6AMY/A==","gain_percent":gain})).await.is_err());
